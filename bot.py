@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji, Update
 from telegram.error import TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, MessageHandler, TypeHandler, filters
 
@@ -45,11 +45,21 @@ async def react(message, emoji):
 
 
 async def start(update, context):
+    chat_type = update.effective_chat.type
     if context.args == ['ayarlar']:
+        if chat_type != 'private':
+            return
         await update.message.reply_text(
             '⚙️ Ayarlar\n\n'
             'Şimdilik varsayılan ayarlar geçerli: Türkçe dil, en yüksek uygun kalite önerilir.\n'
             'Grup ayarları ve dil seçimi sonraki sürümde buraya eklenecek.\n'
+            'Destek: https://t.me/yeb_dbm'
+        )
+        return
+    if update.effective_chat.type != 'private':
+        await update.message.reply_text(
+            'Herkese açık bir video bağlantısı gönder; kalite menüsünü buraya çıkarırım.\n'
+            'YouTube, Instagram, TikTok, X, Facebook ve PeerTube destekleniyor.\n'
             'Destek: https://t.me/yeb_dbm'
         )
         return
@@ -62,15 +72,26 @@ async def start(update, context):
 
 async def on_message(update, context):
     message = update.message
-    if not message or not message.text:
+    if not message:
         return
-    if update.effective_chat.type != 'private':
+    if not message.text and not message.caption:
         return
-    urls = [url for url in URL_PATTERN.findall(message.text) if media.source_for(url)]
+    if message.from_user and message.from_user.is_bot:
+        return
+    chat_type = update.effective_chat.type
+    if chat_type not in ('private', 'group', 'supergroup'):
+        return
+    text = message.text or message.caption or ''
+    urls = [url for url in URL_PATTERN.findall(text) if media.source_for(url)]
     if not urls:
-        if URL_PATTERN.search(message.text):
+        # Sohbet gruplarında desteklenmeyen her bağlantıya cevap yazıp sohbeti doldurma.
+        if chat_type == 'private' and URL_PATTERN.search(text):
             await message.reply_text('Bu sitedeki bağlantı bu sürümde desteklenmiyor.')
         return
+    if chat_type != 'private' and not message.from_user:
+        return
+    urls[0] = urls[0].rstrip('.,;:!?)]}')
+    log.info('Bağlantı algılandı — %s / %s', chat_type, update.effective_chat.id)
     await react(message, '👀')
     context.application.create_task(offer(message, urls[0]), update=update)
 
@@ -126,18 +147,34 @@ def cancel_markup(job_id):
     return InlineKeyboardMarkup([[InlineKeyboardButton('❌ İptal', callback_data=f'x:{job_id}:cancel')]])
 
 
+async def is_chat_admin(chat_id, user_id, bot):
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except TelegramError:
+        return False
+    return member.status in ('administrator', 'creator')
+
+
+def job_owner(job):
+    return job[0].from_user.id if job and job[0].from_user else None
+
+
 async def on_button(update, context):
     query = update.callback_query
-    if update.effective_chat.type != 'private':
-        await query.answer()
-        return
     action, job_id, value = query.data.split(':', 2)
     active = running.get(job_id)
     if active:
         task, cancel = active
-        if action == 'x' and not task.done():
+        job = jobs.get(job_id)
+        owner = job_owner(job)
+        allowed = owner is None or owner == query.from_user.id
+        if not allowed and update.effective_chat.type in ('group', 'supergroup'):
+            allowed = await is_chat_admin(update.effective_chat.id, query.from_user.id, context.bot)
+        if action == 'x' and not task.done() and allowed:
             cancel.set()
             await query.answer('İptal ediliyor…')
+        elif action == 'x' and not task.done():
+            await query.answer('Bu indirmeyi yalnızca başlatan kişi iptal edebilir.')
         else:
             await query.answer('Bu işlem zaten başladı.')
         return
@@ -146,14 +183,26 @@ async def on_button(update, context):
         await query.answer('Bu seçim artık geçerli değil. Bağlantıyı yeniden gönder.')
         return
     source, url, title, options = job
-    if source.from_user.id != query.from_user.id:
-        await query.answer()
+    owner = job_owner(job)
+    if owner is not None and owner != query.from_user.id:
+        if update.effective_chat.type in ('group', 'supergroup') and await is_chat_admin(
+            update.effective_chat.id, query.from_user.id, context.bot
+        ):
+            pass
+        else:
+            await query.answer('Kaliteyi yalnızca bağlantıyı gönderen kişi (veya grup yöneticisi) seçebilir.')
+            return
+    if query.message is None:
+        await query.answer('Bu mesaj artık erişilebilir değil. Bağlantıyı yeniden gönder.', show_alert=True)
         return
     await query.answer()
     if action == 'x':
         jobs.pop(job_id, None)
         await react(source, None)
-        await query.edit_message_text('İptal edildi.')
+        try:
+            await query.edit_message_text('İptal edildi.')
+        except TelegramError:
+            pass
         return
     index = int(value)
     if index >= len(options):
@@ -270,6 +319,16 @@ class BotApplication(Application):
             log.info('Bakım bitti. Bot yeniden hizmette.')
 
 
+async def post_init(application):
+    try:
+        await application.bot.set_my_commands([
+            BotCommand('start', 'Başlat / yardım'),
+            BotCommand('yardim', 'Yardım'),
+        ])
+    except TelegramError:
+        log.warning('Komut listesi ayarlanamadı.')
+
+
 def main():
     error_alerts.configure()
     token = os.getenv('TELEGRAM_BOT_TOKEN')
@@ -279,17 +338,24 @@ def main():
     application = (
         Application.builder().token(token)
         .application_class(BotApplication)
+        .post_init(post_init)
         .read_timeout(30).write_timeout(300).connect_timeout(30).pool_timeout(30)
         .get_updates_read_timeout(30)
         .build()
     )
     application.add_handler(TypeHandler(Update, maintenance.guard), group=-2)
-    application.add_handler(CommandHandler('start', start, filters=filters.ChatType.PRIVATE))
+    application.add_handler(CommandHandler(['start', 'help', 'yardim'], start))
     application.add_handler(ChatMemberHandler(group_welcome.welcome, ChatMemberHandler.MY_CHAT_MEMBER), group=-1)
     application.add_handler(CommandHandler('logbagla', error_alerts.pair, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler('logtest', error_alerts.test_alert, filters=filters.ChatType.PRIVATE))
     application.add_handler(CallbackQueryHandler(on_button, pattern=r'^(?:d:[a-f0-9]{8}:[0-9]|x:[a-f0-9]{8}:cancel)$'))
-    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_message))
+    application.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_message,
+    ))
+    application.add_handler(MessageHandler(
+        (filters.ChatType.GROUP | filters.ChatType.SUPERGROUP)
+        & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message,
+    ))
     application.add_error_handler(error_alerts.on_error)
     try:
         application.run_polling(allowed_updates=maintenance.ALLOWED_UPDATES)
