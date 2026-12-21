@@ -1,0 +1,280 @@
+import asyncio
+import logging
+import os
+import re
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from dotenv import load_dotenv
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji, Update
+from telegram.error import TelegramError
+from telegram.ext import Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, MessageHandler, TypeHandler, filters
+
+import error_alerts
+import group_welcome
+import maintenance
+import media
+
+
+load_dotenv()
+logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s %(message)s', level=logging.INFO)
+logging.getLogger('httpx').setLevel(logging.WARNING)
+log = logging.getLogger('yeb')
+
+MAX_DOWNLOADS = 2
+URL_PATTERN = re.compile(r'https?://\S+')
+jobs = {}
+running = {}
+slots = asyncio.Semaphore(MAX_DOWNLOADS)
+
+
+def size_text(size, estimated):
+    if size is None:
+        return 'boyut bilinmiyor'
+    prefix = '~' if estimated else ''
+    return f'{prefix}{size / 1_000_000:.1f} MB'
+
+
+async def react(message, emoji):
+    try:
+        await message.set_reaction([ReactionTypeEmoji(emoji)] if emoji else [])
+    except TelegramError:
+        pass
+
+
+async def start(update, context):
+    if context.args == ['ayarlar']:
+        await update.message.reply_text(
+            '⚙️ Ayarlar\n\n'
+            'Şimdilik varsayılan ayarlar geçerli: Türkçe dil, en yüksek uygun kalite önerilir.\n'
+            'Grup ayarları ve dil seçimi sonraki sürümde buraya eklenecek.\n'
+            'Destek: https://t.me/yeb_dbm'
+        )
+        return
+    await update.message.reply_text(
+        'Herkese açık bir video bağlantısı gönder. Kaliteyi seçince indirme başlar.\n'
+        'YouTube, Instagram, TikTok, X, Facebook ve Blender PeerTube destekleniyor.\n'
+        'Destek: https://t.me/yeb_dbm'
+    )
+
+
+async def on_message(update, context):
+    message = update.message
+    if not message or not message.text:
+        return
+    if update.effective_chat.type != 'private':
+        return
+    urls = [url for url in URL_PATTERN.findall(message.text) if media.source_for(url)]
+    if not urls:
+        if URL_PATTERN.search(message.text):
+            await message.reply_text('Bu sitedeki bağlantı bu sürümde desteklenmiyor.')
+        return
+    await react(message, '👀')
+    context.application.create_task(offer(message, urls[0]), update=update)
+
+
+async def offer(message, url):
+    status = await message.reply_text('🔍 Bağlantı inceleniyor…', do_quote=True)
+    try:
+        async with slots:
+            title, options = await media.inspect(url)
+    except media.MediaError as error:
+        log.warning('Medya analizi başarısız — %s', error)
+        await react(message, None)
+        await status.edit_text(f'⚠️ {error}')
+        return
+    except TimeoutError as error:
+        await error_alerts.report(message.get_bot(), 'Bağlantı analizi zaman aşımına uğradı', error)
+        await react(message, None)
+        await status.edit_text('⚠️ Bağlantı zaman aşımına uğradı. Tekrar dene.')
+        return
+    except Exception as error:
+        await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error)
+        await react(message, None)
+        await status.edit_text('⚠️ Bağlantı çözümlenemedi.')
+        return
+    if not options:
+        await react(message, None)
+        await status.edit_text('⚠️ Telegram’a gönderilebilecek uygun kalite bulunamadı (50 MB sınırı).')
+        return
+    job_id = uuid.uuid4().hex[:8]
+    title = title[:500]
+    jobs[job_id] = (message, url, title, options)
+    while len(jobs) > 200:
+        jobs.pop(next(iter(jobs)))
+    buttons = [
+        [InlineKeyboardButton(
+            f'{"⭐ " if index == 0 else ""}{q.label} · {size_text(q.size, q.estimated)}',
+            callback_data=f'd:{job_id}:{index}',
+        )]
+        for index, q in enumerate(options)
+    ]
+    buttons.extend(cancel_markup(job_id).inline_keyboard)
+    try:
+        await status.edit_text(
+            f'🎬 {title}\n\nKalite seç:', reply_markup=InlineKeyboardMarkup(buttons),
+            disable_web_page_preview=True,
+        )
+    except TelegramError as error:
+        jobs.pop(job_id, None)
+        await error_alerts.report(message.get_bot(), 'Kalite menüsü gönderilemedi', error)
+
+
+def cancel_markup(job_id):
+    return InlineKeyboardMarkup([[InlineKeyboardButton('❌ İptal', callback_data=f'x:{job_id}:cancel')]])
+
+
+async def on_button(update, context):
+    query = update.callback_query
+    if update.effective_chat.type != 'private':
+        await query.answer()
+        return
+    action, job_id, value = query.data.split(':', 2)
+    active = running.get(job_id)
+    if active:
+        task, cancel = active
+        if action == 'x' and not task.done():
+            cancel.set()
+            await query.answer('İptal ediliyor…')
+        else:
+            await query.answer('Bu işlem zaten başladı.')
+        return
+    job = jobs.get(job_id)
+    if not job:
+        await query.answer('Bu seçim artık geçerli değil. Bağlantıyı yeniden gönder.')
+        return
+    source, url, title, options = job
+    if source.from_user.id != query.from_user.id:
+        await query.answer()
+        return
+    await query.answer()
+    if action == 'x':
+        jobs.pop(job_id, None)
+        await react(source, None)
+        await query.edit_message_text('İptal edildi.')
+        return
+    index = int(value)
+    if index >= len(options):
+        return
+    jobs.pop(job_id, None)
+    cancel = asyncio.Event()
+    task = context.application.create_task(
+        process(query.message, source, url, title, options[index], job_id, cancel), update=update,
+    )
+    running[job_id] = (task, cancel)
+
+
+async def process(status, source, url, title, quality, job_id, cancel):
+    markup = cancel_markup(job_id)
+    last_edit = time.monotonic()
+    percentages = {}
+
+    async def show(text, keyboard=None):
+        try:
+            await status.edit_text(text, reply_markup=keyboard)
+        except TelegramError:
+            pass
+
+    async def on_progress(stream, percent):
+        nonlocal last_edit
+        percentages[stream] = percent
+        if cancel.is_set() or time.monotonic() - last_edit < 2:
+            return
+        last_edit = time.monotonic()
+        total = min(100, sum(percentages.values()) / quality.streams)
+        await show(f'⬇️ {title}\n\n%{total:.0f}', markup)
+
+    async def work():
+        async with slots:
+            with tempfile.TemporaryDirectory(prefix='yeb-') as directory:
+                await show(f'⬇️ {title}\n\n%0', markup)
+                path = await media.download(url, quality, Path(directory), on_progress)
+                await show(f'📤 {title}\n\nGönderiliyor…')
+                await send(status.get_bot(), status.chat_id, path, title, quality.mp3)
+
+    try:
+        await show(f'⏳ {title}\n\nSırada…', markup)
+        worker = asyncio.create_task(work())
+        cancellation = asyncio.create_task(cancel.wait())
+        try:
+            done, _ = await asyncio.wait((worker, cancellation), return_when=asyncio.FIRST_COMPLETED)
+            if worker in done:
+                await worker
+                await show(f'✅ {title}')
+            else:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+                await show('İptal edildi.')
+        finally:
+            cancellation.cancel()
+            if not worker.done():
+                worker.cancel()
+            await asyncio.gather(worker, cancellation, return_exceptions=True)
+    except media.MediaError as error:
+        log.warning('Medya indirme başarısız — %s', error)
+        await show(f'⚠️ {error}')
+    except TimeoutError as error:
+        await error_alerts.report(status.get_bot(), 'İndirme zaman aşımına uğradı', error)
+        await show('⚠️ İndirme zaman aşımına uğradı. Tekrar dene.')
+    except TelegramError as error:
+        await error_alerts.report(status.get_bot(), 'Telegram dosya gönderimi başarısız', error)
+        await show('⚠️ Telegram gönderimi başarısız. Daha düşük kaliteyi deneyebilirsin.')
+    except Exception as error:
+        await error_alerts.report(status.get_bot(), 'İndirme sırasında hata oluştu', error)
+        await show('⚠️ İndirme sırasında bir hata oluştu.')
+    finally:
+        running.pop(job_id, None)
+        await react(source, None)
+
+
+async def send(bot, chat_id, path, title, is_audio):
+    caption = title[:1000]
+    if is_audio:
+        await bot.send_audio(chat_id, path, title=title[:64], caption=caption)
+    elif path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'):
+        await bot.send_photo(chat_id, path, caption=caption)
+    elif path.suffix.lower() == '.mp4':
+        await bot.send_video(chat_id, path, caption=caption, supports_streaming=True)
+    else:
+        await bot.send_document(chat_id, path, caption=caption)
+
+
+class BotApplication(Application):
+    async def start(self):
+        await super().start()
+        if maintenance.finish():
+            log.info('Bakım bitti. Bot yeniden hizmette.')
+
+
+def main():
+    error_alerts.configure()
+    token = os.getenv('TELEGRAM_BOT_TOKEN')
+    if not token:
+        log.error('Telegram bot tokenı ayarlanmamış.')
+        raise SystemExit('.env içinde TELEGRAM_BOT_TOKEN boş.')
+    application = (
+        Application.builder().token(token)
+        .application_class(BotApplication)
+        .read_timeout(30).write_timeout(300).connect_timeout(30).pool_timeout(30)
+        .get_updates_read_timeout(30)
+        .build()
+    )
+    application.add_handler(TypeHandler(Update, maintenance.guard), group=-2)
+    application.add_handler(CommandHandler('start', start, filters=filters.ChatType.PRIVATE))
+    application.add_handler(ChatMemberHandler(group_welcome.welcome, ChatMemberHandler.MY_CHAT_MEMBER), group=-1)
+    application.add_handler(CommandHandler('logbagla', error_alerts.pair, filters=filters.ChatType.PRIVATE))
+    application.add_handler(CommandHandler('logtest', error_alerts.test_alert, filters=filters.ChatType.PRIVATE))
+    application.add_handler(CallbackQueryHandler(on_button, pattern=r'^(?:d:[a-f0-9]{8}:[0-9]|x:[a-f0-9]{8}:cancel)$'))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_message))
+    application.add_error_handler(error_alerts.on_error)
+    try:
+        application.run_polling(allowed_updates=maintenance.ALLOWED_UPDATES)
+    except Exception as error:
+        error_alerts.log_error('Bot çalışması durdu', error)
+        raise SystemExit(1) from None
+
+
+if __name__ == '__main__':
+    main()

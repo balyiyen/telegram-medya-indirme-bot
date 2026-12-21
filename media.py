@@ -1,0 +1,187 @@
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+UPLOAD_LIMIT = 50_000_000
+AUDIO_RATE = 16_000
+SOURCES = {
+    'youtube.com': '(?i).*youtube.*',
+    'youtu.be': '(?i).*youtube.*',
+    'instagram.com': '(?i).*instagram.*',
+    'tiktok.com': '(?i).*tiktok.*',
+    'x.com': '(?i).*twitter.*',
+    'twitter.com': '(?i).*twitter.*',
+    'facebook.com': '(?i).*facebook.*',
+    'fb.watch': '(?i).*facebook.*',
+    'video.blender.org': '(?i).*peertube.*',
+}
+
+
+class MediaError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Quality:
+    label: str
+    selector: str
+    size: int | None
+    estimated: bool = False
+    streams: int = 1
+    mp3: bool = False
+
+
+def source_for(url):
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+        if (parts.scheme != 'https' or parts.username is not None
+                or parts.password is not None or parts.port not in (None, 443)):
+            return None
+    except ValueError:
+        return None
+    for domain, extractor in SOURCES.items():
+        if host == domain or host.endswith('.' + domain):
+            return extractor
+    return None
+
+
+def file_size(fmt, duration):
+    if fmt.get('filesize'):
+        return fmt['filesize'], False
+    if fmt.get('filesize_approx'):
+        return fmt['filesize_approx'], True
+    if duration and fmt.get('tbr'):
+        return round(duration * fmt['tbr'] * 125), True
+    return None, False
+
+
+def qualities(info):
+    if info.get('live_status') in ('is_live', 'is_upcoming'):
+        raise MediaError('Canlı yayın indirme bu sürümde desteklenmiyor.')
+    duration = info.get('duration')
+    formats = [fmt for fmt in reversed(info.get('formats') or [info])
+               if re.fullmatch(r'[a-zA-Z0-9._-]+', fmt.get('format_id') or '')]
+    audio_only = [fmt for fmt in formats if fmt.get('vcodec') == 'none'
+                  and fmt.get('acodec') not in (None, 'none')]
+    aac = next((fmt for fmt in audio_only if fmt.get('ext') == 'm4a'), None)
+    video = {}
+    for fmt in formats:
+        if fmt.get('vcodec') == 'images' or fmt.get('ext') == 'mhtml':
+            continue
+        if fmt.get('vcodec') == 'none' or not (fmt.get('height') or fmt.get('width')):
+            continue
+        dimensions = [fmt[key] for key in ('width', 'height') if fmt.get(key)]
+        resolution = min(dimensions, default=0)
+        size, estimated = file_size(fmt, duration)
+        selector = fmt['format_id']
+        streams = 1
+        if fmt.get('acodec') == 'none' and (aac or audio_only):
+            audio = aac if fmt.get('ext') == 'mp4' and aac else audio_only[0]
+            audio_size, audio_estimate = file_size(audio, duration)
+            size = size + audio_size if size and audio_size else None
+            estimated |= audio_estimate
+            selector += '+' + audio['format_id']
+            streams = 2
+        elif fmt.get('acodec') == 'none':
+            continue
+        if size and size > UPLOAD_LIMIT:
+            continue
+        h264 = fmt.get('vcodec') in ('avc1', 'h264')
+        playable = fmt.get('ext') == 'mp4' and fmt.get('vcodec') not in ('h265', 'hevc')
+        rank = (h264, playable, not estimated and size is not None, size is not None)
+        if resolution not in video or rank > video[resolution][0]:
+            label = f'{resolution}p' if resolution else 'Video'
+            video[resolution] = (rank, Quality(label, selector, size, estimated, streams))
+
+    options = [video[height][1] for height in sorted(video, reverse=True)[:8]]
+    if video or audio_only:
+        mp3_size = round(duration * AUDIO_RATE) if duration else None
+        if mp3_size is None or mp3_size <= UPLOAD_LIMIT:
+            options.append(Quality('MP3 (128 kbps)', 'ba/b[height<=360]/b', mp3_size, True, mp3=True))
+    return options
+
+
+async def run_ytdlp(url, *args, on_progress=None):
+    extractor = source_for(url)
+    if not extractor:
+        raise MediaError('Bu bağlantı adresi desteklenmiyor.')
+    env = os.environ.copy()
+    for name in ('TELEGRAM_BOT_TOKEN', 'FASTSAVER_API_KEY'):
+        env.pop(name, None)
+    env['PYTHONIOENCODING'] = 'utf-8'
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-playlist',
+        '--playlist-items', '1', '--use-extractors', extractor,
+        '--socket-timeout', '15', '--extractor-retries', '1', '--retries', '1',
+        '--js-runtimes', 'node', '--match-filters', '!is_live', *args, '--', url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        limit=16 * 1024 * 1024, env=env,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+    )
+    output = []
+    try:
+        async for raw in process.stdout:
+            line = raw.decode('utf-8', errors='replace').strip()
+            if line.startswith('PROGRESS:'):
+                if on_progress:
+                    _, stream, percent = line.split(':', 2)
+                    match = re.search(r'(\d+(?:\.\d+)?)%', percent)
+                    if match:
+                        await on_progress(stream, float(match[1]))
+            elif line:
+                output.append(line)
+        if await process.wait() != 0:
+            raise MediaError('Medya alınamadı. Bağlantı herkese açık olmayabilir veya site indirmeyi engelliyor olabilir.')
+        return output
+    finally:
+        if process.returncode is None:
+            if os.name == 'nt':
+                killer = await asyncio.create_subprocess_exec(
+                    'taskkill.exe', '/PID', str(process.pid), '/T', '/F',
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                await killer.wait()
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.communicate()
+
+
+async def inspect(url):
+    async with asyncio.timeout(60):
+        lines = await run_ytdlp(url, '--dump-json')
+    if not lines:
+        raise MediaError('Bağlantıda indirilebilir içerik bulunamadı.')
+    info = json.loads(lines[0])
+    return info.get('title') or 'Medya', qualities(info)
+
+
+async def download(url, quality, directory, on_progress):
+    postprocess = ('-x', '--audio-format', 'mp3', '--audio-quality', '128K') if quality.mp3 else ()
+    async with asyncio.timeout(600):
+        lines = await run_ytdlp(
+            url, '--format', quality.selector, '--max-filesize', str(UPLOAD_LIMIT),
+            '--windows-filenames', '-o', str(directory / '%(title).80B.%(ext)s'),
+            '--print', 'after_move:filepath', '--newline', '--progress', '--progress-delta', '1',
+            '--progress-template', 'download:PROGRESS:%(info.format_id)s:%(progress._percent_str)s',
+            *postprocess, on_progress=on_progress,
+        )
+    if not lines:
+        raise MediaError('Dosya indirilemedi veya Telegram’ın 50 MB sınırını aşıyor.')
+    path = Path(lines[-1]).resolve()
+    if path.parent != directory.resolve() or not path.is_file():
+        raise MediaError('İndirilen dosya bulunamadı.')
+    if path.stat().st_size > UPLOAD_LIMIT:
+        raise MediaError('Dosya 50 MB sınırını aştı. Daha düşük kaliteyi dene.')
+    return path
