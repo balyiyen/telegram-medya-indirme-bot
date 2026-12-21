@@ -123,6 +123,7 @@ TEXTS = {
     'welcome.dm': {'tr': '⚙️ DM (Ayarlar)', 'en': '⚙️ DM (Settings)'},
     'welcome.support': {'tr': '💬 Destek', 'en': '💬 Support'},
     'support.button': {'tr': 'Destek', 'en': 'Support'},
+    'greeting.reply': {'tr': 'Aleyküm selam', 'en': 'Aleyküm selam'},
 }
 
 

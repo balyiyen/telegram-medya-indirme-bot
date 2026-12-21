@@ -34,6 +34,9 @@ log = logging.getLogger('yeb')
 MAX_DOWNLOADS = 2
 AUTO_SELECT_SECONDS = 30
 URL_PATTERN = re.compile(r'https?://\S+')
+# Uzun selam biçimi: "selamün aleyküm" (kısa "sa/slm/selam" tetiklemez).
+# Büyük/küçük harf ve selamdan sonraki ek metin önemsiz; "ö/ü" yerine "o/u" yazımı da kabul.
+GREETING_PATTERN = re.compile(r'selam[uü]n\s*aleyk[uü]m', re.IGNORECASE)
 SUPPORT_URL = 'https://t.me/yeb_dbm'
 jobs = {}
 owners = {}
@@ -193,6 +196,10 @@ async def on_message(update, context):
         return
     text = message.text or message.caption or ''
     urls = [url for url in URL_PATTERN.findall(text) if media.source_for(url)]
+    if GREETING_PATTERN.search(text):
+        await message.reply_text(texts.t(lang(update.effective_chat.id), 'greeting.reply'))
+        if not urls:
+            return
     if not urls:
         # Sohbet gruplarında desteklenmeyen her bağlantıya cevap yazıp sohbeti doldurma.
         if chat_type == 'private' and URL_PATTERN.search(text):
