@@ -64,7 +64,7 @@ py -m venv .venv
 ## Kullanım
 
 - **DM:** Bağlantıyı gönder, kaliteyi seç. Hepsi bu.
-- **Grup:** Botu gruba ekle, bağlantıyı paylaş. Şu an bağlantılar DM'de işleniyor; grup içi işleme sonraki sürümde.
+- **Grup:** Botu gruba ekle, gruba bağlantı gönder. Kalite menüsü grubun içinde çıkar; indirmeyi başlatan kişi (veya grup yöneticisi) kaliteyi seçebilir ve iptal edebilir. `/start` ve `/yardim` gruplarda da çalışır.
 - **Hata bildirimleri:** Proje klasöründeki `.log-owner` dosyasındaki `/logbagla ...` satırını botun DM'ine gönder. Eşleşme onaylanınca bildirimler oraya gelir. `/logtest` ile deneyebilirsin.
 
 ## Bilmen gerekenler

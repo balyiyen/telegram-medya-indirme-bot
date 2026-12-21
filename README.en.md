@@ -64,7 +64,7 @@ py -m venv .venv
 ## Usage
 
 - **DM:** Send a link, pick a quality. That's it.
-- **Group:** Add the bot to a group and share a link. Links are currently processed in DM; in-group processing lands in the next release.
+- **Group:** Add the bot to a group, send the link in the group. The quality menu appears in the group; the person who sent the link (or a group admin) can pick the quality and cancel. `/start` and `/yardim` work in groups too.
 - **Error alerts:** Send the `/logbagla ...` line from the `.log-owner` file in the project folder to the bot's DM. Once paired, alerts arrive there. Try `/logtest`.
 
 ## Caveats
