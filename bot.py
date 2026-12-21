@@ -8,8 +8,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telegram import (
-    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
-    InputMediaVideo, ReactionTypeEmoji, Update,
+    BotCommand, Chat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+    InputMediaVideo, MessageOriginChannel, MessageOriginChat, ReactionTypeEmoji, Update,
 )
 from telegram.error import TelegramError, TimedOut
 from telegram.helpers import create_deep_linked_url
@@ -44,6 +44,7 @@ owners = {}
 menus = {}
 timers = {}
 running = {}
+pending_add = {}
 slots = asyncio.Semaphore(MAX_DOWNLOADS)
 
 
@@ -73,9 +74,21 @@ async def react(message, emoji):
         pass
 
 
-def settings_text(chat_id, user_id):
+async def visible_groups(user_id, bot):
+    """Groups the user may manage: added by them, or where they are an admin."""
+    groups = []
+    for group in settings.known_groups():
+        if group.get('added_by') == user_id:
+            groups.append(group)
+            continue
+        if await is_chat_admin(group['id'], user_id, bot):
+            groups.append(group)
+    return groups
+
+
+async def settings_text(chat_id, user_id, bot):
     language = lang(chat_id)
-    groups = [g for g in settings.groups_for(user_id) if g['id'] != chat_id]
+    groups = [g for g in await visible_groups(user_id, bot) if g['id'] != chat_id]
     lines = [
         texts.t(language, 'settings.title'),
         '',
@@ -91,6 +104,7 @@ def settings_text(chat_id, user_id):
         buttons.append([InlineKeyboardButton(
             f'⚙️ {group["title"][:40]}', callback_data=f'grp:{group["id"]}',
         )])
+    buttons.append([InlineKeyboardButton(texts.t(language, 'settings.manual_button'), callback_data='add:start')])
     buttons.append([InlineKeyboardButton(texts.t(language, 'settings.support'), url=SUPPORT_URL)])
     return '\n'.join(lines), InlineKeyboardMarkup(buttons)
 
@@ -102,7 +116,7 @@ async def start(update, context):
         if update.effective_chat.type != 'private':
             await update.message.reply_text(texts.t(language, 'settings.dm_only'))
             return
-        text, markup = settings_text(chat_id, update.effective_user.id)
+        text, markup = await settings_text(chat_id, update.effective_user.id, context.bot)
         await update.message.reply_text(text, reply_markup=markup, parse_mode='HTML')
         return
     if update.effective_chat.type != 'private':
@@ -132,7 +146,7 @@ async def on_menu(update, context):
             await query.answer(texts.t(language, 'settings.dm_only'), show_alert=True)
             return
         await query.answer()
-        text, markup = settings_text(update.effective_chat.id, query.from_user.id)
+        text, markup = await settings_text(update.effective_chat.id, query.from_user.id, context.bot)
         try:
             await query.edit_message_text(text, reply_markup=markup, parse_mode='HTML')
         except TelegramError:
@@ -142,7 +156,7 @@ async def on_menu(update, context):
         language = lang(update.effective_chat.id)
         target = int(data.split(':', 1)[1])
         if chat_type != 'private' or not any(
-            g['id'] == target for g in settings.groups_for(query.from_user.id)
+            g['id'] == target for g in await visible_groups(query.from_user.id, context.bot)
         ):
             await query.answer(texts.t(language, 'settings.only_adder'), show_alert=True)
             return
@@ -172,19 +186,68 @@ async def on_menu(update, context):
             await query.answer(texts.t(language, 'settings.dm_only'), show_alert=True)
             return
         if target != update.effective_chat.id:
-            allowed = any(g['id'] == target for g in settings.groups_for(query.from_user.id))
-            if not allowed and target < 0:
-                allowed = await is_chat_admin(target, query.from_user.id, context.bot)
+            allowed = await is_chat_admin(target, query.from_user.id, context.bot)
+            if not allowed:
+                allowed = any(g['id'] == target for g in await visible_groups(query.from_user.id, context.bot))
             if not allowed:
                 await query.answer(texts.t(language, 'settings.only_adder'), show_alert=True)
                 return
         settings.set_language(target, code)
         await query.answer(texts.t(lang(target), 'settings.saved', name=texts.language_name(code)))
-        text, markup = settings_text(update.effective_chat.id, query.from_user.id)
+        text, markup = await settings_text(update.effective_chat.id, query.from_user.id, context.bot)
         try:
             await query.edit_message_text(text, reply_markup=markup, parse_mode='HTML')
         except TelegramError:
             pass
+        return
+    if data.startswith('add:'):
+        language = lang(update.effective_chat.id)
+        if chat_type != 'private':
+            await query.answer(texts.t(language, 'settings.manual_private'), show_alert=True)
+            return
+        value = data.split(':', 1)[1]
+        if value == 'start':
+            await query.answer()
+            pending_add[query.from_user.id] = 'forward'
+            markup = InlineKeyboardMarkup([
+                [InlineKeyboardButton(texts.t(language, 'settings.manual_enter_id'),
+                                      callback_data='add:manual')],
+                [InlineKeyboardButton(texts.t(language, 'settings.cancel'),
+                                      callback_data='add:cancel')],
+            ])
+            try:
+                await query.edit_message_text(
+                    texts.t(language, 'settings.manual_prompt'), reply_markup=markup,
+                )
+            except TelegramError:
+                pass
+            return
+        if value == 'manual':
+            await query.answer()
+            pending_add[query.from_user.id] = 'text'
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton(texts.t(language, 'settings.cancel'), callback_data='add:cancel'),
+            ]])
+            try:
+                await query.edit_message_text(
+                    texts.t(language, 'settings.manual_ask_id'), reply_markup=markup,
+                )
+            except TelegramError:
+                pass
+            return
+        if value == 'cancel':
+            pending_add.pop(query.from_user.id, None)
+            await query.answer()
+            text, markup = await settings_text(update.effective_chat.id, query.from_user.id, context.bot)
+            try:
+                await query.edit_message_text(
+                    texts.t(language, 'settings.manual_cancel') + '\n\n' + text,
+                    reply_markup=markup, parse_mode='HTML',
+                )
+            except TelegramError:
+                pass
+            return
+        await query.answer()
         return
     await query.answer()
 
@@ -193,14 +256,28 @@ async def on_message(update, context):
     message = update.message
     if not message:
         return
-    if not message.text and not message.caption:
-        return
     if message.from_user and message.from_user.is_bot:
         return
     chat_type = update.effective_chat.type
     if chat_type not in ('private', 'group', 'supergroup'):
         return
+    # Manuel grup ekleme: DM'de sıradaki mesaj (iletilen veya kimlik) grup eklemek için kullanılır.
+    if chat_type == 'private' and message.from_user:
+        step = pending_add.get(message.from_user.id)
+        if step == 'forward':
+            pending_add.pop(message.from_user.id, None)
+            await add_group_from_forward(update, context)
+            return
+        if step == 'text':
+            pending_add.pop(message.from_user.id, None)
+            await add_group_from_text(update, context, message.text or message.caption or '')
+            return
+    if not message.text and not message.caption:
+        return
     text = message.text or message.caption or ''
+    if chat_type in ('group', 'supergroup') and settings.title(update.effective_chat.id) is None:
+        # Botun gördüğü grubu kaydet; böylece grup ayarları DM menüsünde listelenir.
+        settings.remember_group(update.effective_chat.id, update.effective_chat.title or str(update.effective_chat.id))
     urls = [url for url in URL_PATTERN.findall(text) if media.source_for(url)]
     if GREETING_PATTERN.search(text):
         await message.reply_text(texts.t(lang(update.effective_chat.id), 'greeting.reply'))
@@ -318,6 +395,61 @@ async def is_chat_admin(chat_id, user_id, bot):
 
 def job_owner(job_id):
     return owners.get(job_id)
+
+
+async def add_group_from_forward(update, context):
+    message = update.message
+    language = lang(update.effective_chat.id)
+    origin = getattr(message, 'forward_origin', None)
+    chat = None
+    if isinstance(origin, (MessageOriginChat, MessageOriginChannel)):
+        chat = origin.sender_chat
+    elif origin is not None:
+        await message.reply_text(texts.t(language, 'settings.manual_wrong_chat'))
+        return
+    else:
+        # İletilen mesaj değil: kullanıcı zaten grubun içinden yönlendirmiş olabilir.
+        chat = message.chat
+    if chat is None or getattr(chat, 'type', None) not in ('group', 'supergroup', 'channel'):
+        await message.reply_text(texts.t(language, 'settings.manual_wrong_chat'))
+        return
+    await register_group(update, context, chat.id, chat.title or getattr(chat, 'username', None))
+
+
+async def add_group_from_text(update, context, text):
+    message = update.message
+    language = lang(update.effective_chat.id)
+    raw = (text or '').strip()
+    if not raw.lstrip('-').isdigit():
+        await message.reply_text(texts.t(language, 'settings.manual_invalid'))
+        return
+    await register_group(update, context, int(raw), None)
+
+
+async def register_group(update, context, chat_id, title):
+    message = update.message
+    user_id = update.effective_user.id if update.effective_user else None
+    language = lang(update.effective_chat.id)
+    if chat_id >= 0:
+        await message.reply_text(texts.t(language, 'settings.manual_invalid'))
+        return
+    allowed = await is_chat_admin(chat_id, user_id, context.bot)
+    if not allowed:
+        allowed = any(g['id'] == chat_id for g in settings.groups_for(user_id))
+    if not allowed:
+        await message.reply_text(texts.t(language, 'settings.manual_need_admin'))
+        return
+    name = title
+    if not name:
+        try:
+            name = (await context.bot.get_chat(chat_id)).title
+        except TelegramError:
+            name = None
+    if name:
+        settings.set_title(chat_id, name)
+    settings.remember_group(chat_id, name or str(chat_id), added_by=user_id)
+    await message.reply_text(texts.t(language, 'settings.manual_added',
+                                     group=name or str(chat_id)))
 
 
 async def on_button(update, context):
@@ -557,13 +689,13 @@ def register_handlers(application):
     application.add_handler(CommandHandler('logbagla', error_alerts.pair, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler('logtest', error_alerts.test_alert, filters=filters.ChatType.PRIVATE))
     application.add_handler(CallbackQueryHandler(
-        on_menu, pattern=r'^(?:menu:-?\d+|grp:-?\d+|lang:(?:tr|en):-?\d+)$',
+        on_menu, pattern=r'^(?:menu:-?\d+|grp:-?\d+|lang:(?:tr|en):-?\d+|add:(?:start|manual|cancel))$',
     ))
     application.add_handler(CallbackQueryHandler(
         on_button, pattern=r'^(?:d:[a-f0-9]{8}:[0-9]|x:[a-f0-9]{8}:cancel)$',
     ))
     application.add_handler(MessageHandler(
-        filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_message,
+        filters.ChatType.PRIVATE & ~filters.COMMAND, on_message,
     ))
     application.add_handler(MessageHandler(
         (filters.ChatType.GROUP | filters.ChatType.SUPERGROUP)

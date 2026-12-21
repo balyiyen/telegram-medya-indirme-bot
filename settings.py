@@ -55,6 +55,13 @@ def title(chat_id):
     return entry.get('title')
 
 
+def set_title(chat_id, title):
+    data = _load()
+    entry = data['chats'].setdefault(str(chat_id), {})
+    entry['title'] = title
+    _save(data)
+
+
 def groups_for(user_id):
     """Groups where the bot was added by this user or that they own according to the bot."""
     data = _load()
@@ -64,4 +71,15 @@ def groups_for(user_id):
         if chat_id.lstrip('-').isdigit()
         and int(chat_id) < 0
         and entry.get('added_by') == user_id
+    ]
+
+
+def known_groups():
+    """Every group/channel the bot has seen, whoever added it."""
+    data = _load()
+    return [
+        {'id': int(chat_id), 'title': entry.get('title') or str(chat_id),
+         'added_by': entry.get('added_by')}
+        for chat_id, entry in data['chats'].items()
+        if chat_id.lstrip('-').isdigit() and int(chat_id) < 0
     ]

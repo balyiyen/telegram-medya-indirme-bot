@@ -46,6 +46,48 @@ TEXTS = {
         'tr': 'Dil güncellendi: {name}',
         'en': 'Language updated: {name}',
     },
+    'settings.manual_button': {'tr': '➕ Grup ekle', 'en': '➕ Add group'},
+    'settings.manual_prompt': {
+        'tr': 'Eklemek istediğin grubu seç: kendi grubunu buraya yönlendirebilir veya '
+              '\u201cKanal/grup kimliği gir\u201d ile elle girebilirsin.',
+        'en': 'Pick the group to add: forward a message from it here, or '
+              '\u201cEnter a channel/group ID\u201d manually.',
+    },
+    'settings.manual_enter_id': {
+        'tr': '✏️ Kanal/grup kimliği gir',
+        'en': '✏️ Enter a channel/group ID',
+    },
+    'settings.manual_ask_id': {
+        'tr': 'Grup veya kanalın sayısal kimliğini gönder (\u201c-100\u201d ile başlar). '
+              'İpucu: bir grup/kanaldan gelen herhangi bir mesajı bana iletmen yeterli.',
+        'en': 'Send the numeric ID of the group or channel (starts with \u201c-100\u201d). '
+              'Tip: forwarding any message from that group/channel to me is enough.',
+    },
+    'settings.manual_need_admin': {
+        'tr': 'Bu grubu eklemek için orada yönetici olman veya botu senin eklemiş olman gerekir.',
+        'en': 'To add this group you must be an admin there or have added the bot.',
+    },
+    'settings.manual_added': {
+        'tr': 'Grup eklendi: {group}',
+        'en': 'Group added: {group}',
+    },
+    'settings.manual_invalid': {
+        'tr': 'Geçerli bir grup/kanal kimliği değil. \u201c-100\u201d ile başlayan sayıyı gönder.',
+        'en': 'Not a valid group/channel ID. Send a number starting with \u201c-100\u201d.',
+    },
+    'settings.manual_wrong_chat': {
+        'tr': 'Bu gruptan ilettiğin mesaj bir grup/kanala ait değil.',
+        'en': 'The forwarded message is not from a group or channel.',
+    },
+    'settings.manual_private': {
+        'tr': 'Bu ayar yalnızca özel sohbette kullanılır.',
+        'en': 'This option works only in a private chat.',
+    },
+    'settings.cancel': {'tr': '✖️ Vazgeç', 'en': '✖️ Cancel'},
+    'settings.manual_cancel': {
+        'tr': 'Grup ekleme iptal edildi.',
+        'en': 'Adding a group was cancelled.',
+    },
     'settings.back': {'tr': '⬅️ Gruplar', 'en': '⬅️ Groups'},
     'settings.support': {'tr': '💬 Destek', 'en': '💬 Support'},
     'settings.language_hint': {
