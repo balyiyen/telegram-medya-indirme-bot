@@ -72,6 +72,7 @@ py -m venv .venv
 - **50 MB limit:** The Telegram Cloud Bot API does not let bots send files over 50 MB. Bigger files need a [Local Bot API Server](https://github.com/tdlib/telegram-bot-api), which this version does not ship. Qualities above the limit are never listed.
 - **Site blocks:** Instagram, X and Facebook sometimes block bot access. Even a public link can fail.
 - **Copyright:** You are responsible for how you use downloaded content. This is a technical tool only.
+- **Site rules and ban risk:** YouTube, Instagram, TikTok, X and Facebook prohibit automated access and unauthorised downloads in their terms. This tool never uses account cookies, so the risk falls on the machine's IP rather than your account: heavy use can trigger "Sign in to confirm you're not a bot", 403/429 errors or a temporary IP block. Blocks usually last hours to days; a home connection and a slow pace lower the risk.
 
 ## Files
 

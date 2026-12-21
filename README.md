@@ -72,6 +72,7 @@ py -m venv .venv
 - **50 MB sınırı:** Telegram Cloud Bot API'si botların 50 MB'tan büyük dosya göndermesine izin vermez. Daha büyük dosyalar için [Local Bot API Server](https://github.com/tdlib/telegram-bot-api) gerekir; bu sürümde kurulu değil. Sınırı aşan kaliteler listede hiç gösterilmez.
 - **Site engelleri:** Instagram, X ve Facebook zaman zaman bot erişimini engeller. Bağlantı herkese açık olsa da indirme başarısız olabilir.
 - **Telif ve kullanım:** İndirdiğin içeriğin kullanım hakkı sana aittir. Bu araç yalnızca teknik bir indirme aracıdır.
+- **Site kuralları ve ban riski:** YouTube, Instagram, TikTok, X ve Facebook kullanım şartlarında otomatik erişimi ve izinsiz indirmeyi yasaklar. Bu araç hesap çerezi kullanmadığı için hesabın değil, çalıştığı makinenin IP'si risk altındadır: çok sık indirmede "Sign in to confirm you're not a bot", 403/429 veya geçici IP engeli görülebilir. Engeller genelde birkaç saat–birkaç gün sürer; ev bağlantısından ve yavaş tempoda kullanmak riski düşürür.
 
 ## Dosyalar
 
