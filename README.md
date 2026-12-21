@@ -14,7 +14,7 @@ Telegram botu: herkese açık medya bağlantısını analiz eder, kalite/boyut d
 ## Özellikler
 
 - **Bağlantı analizi:** YouTube, Instagram, TikTok, X/Twitter, Facebook ve PeerTube (`yt-dlp` desteklediği ölçüde).
-- **Kalite düğmeleri:** Her kalite için boyut (tahmini veya kesin) ve en yüksek uygun kaliteye ⭐ işareti. İndirme yalnızca sen seçtikten sonra başlar.
+- **Kalite düğmeleri:** Her kalite için boyut (tahmini veya kesin) ve en yüksek uygun kaliteye ⭐ işareti. 30 saniye içinde seçim yapılmazsa en iyi video kalitesi otomatik indirilir.
 - **Medya türü:** Video mümkünse oynatılabilir Telegram videosu, fotoğraf fotoğraf olarak, uygun içerikte MP3 ses olarak gönderilir.
 - **İlerleme ve iptal:** İndirme sırasında yüzde gösterilir; hem sırada beklerken hem indirirken iptal edilebilir.
 - **👀 tepkisi:** Desteklenen bağlantı fark edilir edilmez kaynak mesaja tepki verilir.

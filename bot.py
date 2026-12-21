@@ -24,8 +24,12 @@ logging.getLogger('httpx').setLevel(logging.WARNING)
 log = logging.getLogger('yeb')
 
 MAX_DOWNLOADS = 2
+AUTO_SELECT_SECONDS = 30
 URL_PATTERN = re.compile(r'https?://\S+')
 jobs = {}
+owners = {}
+menus = {}
+timers = {}
 running = {}
 slots = asyncio.Semaphore(MAX_DOWNLOADS)
 
@@ -93,10 +97,10 @@ async def on_message(update, context):
     urls[0] = urls[0].rstrip('.,;:!?)]}')
     log.info('Bağlantı algılandı — %s / %s', chat_type, update.effective_chat.id)
     await react(message, '👀')
-    context.application.create_task(offer(message, urls[0]), update=update)
+    context.application.create_task(offer(context, message, urls[0]), update=update)
 
 
-async def offer(message, url):
+async def offer(context, message, url):
     status = await message.reply_text('🔍 Bağlantı inceleniyor…', do_quote=True)
     try:
         async with slots:
@@ -123,8 +127,10 @@ async def offer(message, url):
     job_id = uuid.uuid4().hex[:8]
     title = title[:500]
     jobs[job_id] = (message, url, title, options)
+    owners[job_id] = message.from_user.id if message.from_user else None
     while len(jobs) > 200:
-        jobs.pop(next(iter(jobs)))
+        oldest = next(iter(jobs))
+        clear_menu(oldest)
     buttons = [
         [InlineKeyboardButton(
             f'{"⭐ " if index == 0 else ""}{q.label} · {size_text(q.size, q.estimated)}',
@@ -135,12 +141,44 @@ async def offer(message, url):
     buttons.extend(cancel_markup(job_id).inline_keyboard)
     try:
         await status.edit_text(
-            f'🎬 {title}\n\nKalite seç:', reply_markup=InlineKeyboardMarkup(buttons),
+            f'🎬 {title}\n\nKalite seç · {AUTO_SELECT_SECONDS} sn içinde seçilmezse en iyi kaliteyle indirilir:',
+            reply_markup=InlineKeyboardMarkup(buttons),
             disable_web_page_preview=True,
         )
     except TelegramError as error:
-        jobs.pop(job_id, None)
+        clear_menu(job_id)
         await error_alerts.report(message.get_bot(), 'Kalite menüsü gönderilemedi', error)
+        return
+    menus[job_id] = status
+    timers[job_id] = context.application.create_task(menu_timeout(context, job_id))
+
+
+def clear_menu(job_id, drop_owner=True):
+    jobs.pop(job_id, None)
+    if drop_owner:
+        owners.pop(job_id, None)
+    menus.pop(job_id, None)
+    timer = timers.pop(job_id, None)
+    if timer and not timer.done():
+        timer.cancel()
+
+
+async def menu_timeout(context, job_id):
+    await asyncio.sleep(AUTO_SELECT_SECONDS)
+    timers.pop(job_id, None)
+    job = jobs.get(job_id)
+    status = menus.get(job_id)
+    if not job or status is None or job_id in running:
+        return
+    clear_menu(job_id, drop_owner=False)
+    source, url, title, options = job
+    best = next((q for q in options if not q.mp3), options[0])
+    log.info('Kalite seçilmedi — en iyi kalite otomatik seçildi (%s) / %s', best.label, job_id)
+    cancel = asyncio.Event()
+    task = context.application.create_task(
+        process(status, source, url, title, best, job_id, cancel, auto=True),
+    )
+    running[job_id] = (task, cancel)
 
 
 def cancel_markup(job_id):
@@ -155,8 +193,8 @@ async def is_chat_admin(chat_id, user_id, bot):
     return member.status in ('administrator', 'creator')
 
 
-def job_owner(job):
-    return job[0].from_user.id if job and job[0].from_user else None
+def job_owner(job_id):
+    return owners.get(job_id)
 
 
 async def on_button(update, context):
@@ -165,8 +203,7 @@ async def on_button(update, context):
     active = running.get(job_id)
     if active:
         task, cancel = active
-        job = jobs.get(job_id)
-        owner = job_owner(job)
+        owner = job_owner(job_id)
         allowed = owner is None or owner == query.from_user.id
         if not allowed and update.effective_chat.type in ('group', 'supergroup'):
             allowed = await is_chat_admin(update.effective_chat.id, query.from_user.id, context.bot)
@@ -183,7 +220,7 @@ async def on_button(update, context):
         await query.answer('Bu seçim artık geçerli değil. Bağlantıyı yeniden gönder.')
         return
     source, url, title, options = job
-    owner = job_owner(job)
+    owner = job_owner(job_id)
     if owner is not None and owner != query.from_user.id:
         if update.effective_chat.type in ('group', 'supergroup') and await is_chat_admin(
             update.effective_chat.id, query.from_user.id, context.bot
@@ -197,7 +234,7 @@ async def on_button(update, context):
         return
     await query.answer()
     if action == 'x':
-        jobs.pop(job_id, None)
+        clear_menu(job_id)
         await react(source, None)
         try:
             await query.edit_message_text('İptal edildi.')
@@ -207,7 +244,7 @@ async def on_button(update, context):
     index = int(value)
     if index >= len(options):
         return
-    jobs.pop(job_id, None)
+    clear_menu(job_id, drop_owner=False)
     cancel = asyncio.Event()
     task = context.application.create_task(
         process(query.message, source, url, title, options[index], job_id, cancel), update=update,
@@ -215,10 +252,11 @@ async def on_button(update, context):
     running[job_id] = (task, cancel)
 
 
-async def process(status, source, url, title, quality, job_id, cancel):
+async def process(status, source, url, title, quality, job_id, cancel, auto=False):
     markup = cancel_markup(job_id)
     last_edit = time.monotonic()
     percentages = {}
+    prefix = f'🎯 En iyi kalite seçildi ({quality.label})\n\n' if auto else ''
 
     async def show(text, keyboard=None):
         try:
@@ -233,18 +271,18 @@ async def process(status, source, url, title, quality, job_id, cancel):
             return
         last_edit = time.monotonic()
         total = min(100, sum(percentages.values()) / quality.streams)
-        await show(f'⬇️ {title}\n\n%{total:.0f}', markup)
+        await show(f'{prefix}⬇️ {title}\n\n%{total:.0f}', markup)
 
     async def work():
         async with slots:
             with tempfile.TemporaryDirectory(prefix='yeb-') as directory:
-                await show(f'⬇️ {title}\n\n%0', markup)
+                await show(f'{prefix}⬇️ {title}\n\n%0', markup)
                 path = await media.download(url, quality, Path(directory), on_progress)
-                await show(f'📤 {title}\n\nGönderiliyor…')
+                await show(f'{prefix}📤 {title}\n\nGönderiliyor…')
                 await send(status.get_bot(), status.chat_id, path, title, quality.mp3)
 
     try:
-        await show(f'⏳ {title}\n\nSırada…', markup)
+        await show(f'{prefix}⏳ {title}\n\nSırada…', markup)
         worker = asyncio.create_task(work())
         cancellation = asyncio.create_task(cancel.wait())
         try:
@@ -275,6 +313,7 @@ async def process(status, source, url, title, quality, job_id, cancel):
         await show('⚠️ İndirme sırasında bir hata oluştu.')
     finally:
         running.pop(job_id, None)
+        owners.pop(job_id, None)
         await react(source, None)
 
 
