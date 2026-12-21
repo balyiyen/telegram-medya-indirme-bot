@@ -28,9 +28,9 @@ A Telegram bot: analyse any public media link, get quality/size buttons, and rec
 
 ## Screenshots
 
-| Quality menu | Downloading | Group welcome |
-| --- | --- | --- |
-| ![](docs/01-kalite.jpg) | ![](docs/02-indirme.jpg) | ![](docs/03-grup.jpg) |
+| Quality menu | Downloading |
+| --- | --- |
+| ![](docs/01-kalite.jpg) | ![](docs/02-indirme.jpg) |
 
 ## Requirements
 
