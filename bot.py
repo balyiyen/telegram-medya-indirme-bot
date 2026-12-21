@@ -12,6 +12,7 @@ from telegram import (
     InputMediaVideo, ReactionTypeEmoji, Update,
 )
 from telegram.error import TelegramError, TimedOut
+from telegram.helpers import create_deep_linked_url
 from telegram.ext import (
     Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler,
     MessageHandler, TypeHandler, filters,
@@ -54,10 +55,15 @@ def limit_text():
     return f'{media.UPLOAD_LIMIT / 1_000_000:.0f} MB'
 
 
-def support_markup(language='tr'):
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(texts.t(language, 'support.button'), url=SUPPORT_URL),
-    ]])
+def support_markup(language='tr', bot_username=None):
+    buttons = []
+    if bot_username:
+        buttons.append(InlineKeyboardButton(
+            texts.t(language, 'welcome.dm'),
+            url=create_deep_linked_url(bot_username, 'ayarlar'),
+        ))
+    buttons.append(InlineKeyboardButton(texts.t(language, 'support.button'), url=SUPPORT_URL))
+    return InlineKeyboardMarkup([buttons])
 
 
 async def react(message, emoji):
@@ -102,7 +108,7 @@ async def start(update, context):
     if update.effective_chat.type != 'private':
         await update.message.reply_text(
             texts.t(language, 'start.group'),
-            reply_markup=support_markup(language),
+            reply_markup=support_markup(language, context.bot.username),
             disable_web_page_preview=True,
         )
         return
