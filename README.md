@@ -28,9 +28,9 @@ Telegram botu: herkese açık medya bağlantısını analiz eder, kalite/boyut d
 
 ## Ekran görüntüleri
 
-| Kalite menüsü | İndirme sürüyor |
+| Kalite menüsü | Telegram'a teslim |
 | --- | --- |
-| ![](docs/01-kalite.jpg) | ![](docs/02-indirme.jpg) |
+| ![](docs/01-kalite.jpg) | ![](docs/02-teslim.jpg) |
 
 ## Gereksinimler
 

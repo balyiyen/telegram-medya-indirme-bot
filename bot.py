@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji, Update
-from telegram.error import TelegramError
+from telegram.error import TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, MessageHandler, TypeHandler, filters
 
 import error_alerts
@@ -229,16 +229,38 @@ async def process(status, source, url, title, quality, job_id, cancel):
         await react(source, None)
 
 
+SEND_TIMEOUT = 600
+
+
 async def send(bot, chat_id, path, title, is_audio):
     caption = title[:1000]
-    if is_audio:
-        await bot.send_audio(chat_id, path, title=title[:64], caption=caption)
-    elif path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'):
-        await bot.send_photo(chat_id, path, caption=caption)
-    elif path.suffix.lower() == '.mp4':
-        await bot.send_video(chat_id, path, caption=caption, supports_streaming=True)
-    else:
-        await bot.send_document(chat_id, path, caption=caption)
+
+    async def deliver():
+        if is_audio:
+            return await bot.send_audio(
+                chat_id, path, title=title[:64], caption=caption,
+                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+            )
+        if path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'):
+            return await bot.send_photo(
+                chat_id, path, caption=caption,
+                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+            )
+        if path.suffix.lower() == '.mp4':
+            return await bot.send_video(
+                chat_id, path, caption=caption, supports_streaming=True,
+                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+            )
+        return await bot.send_document(
+            chat_id, path, caption=caption,
+            read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+        )
+
+    try:
+        await deliver()
+    except TimedOut:
+        log.warning('Telegram dosya gönderimi zaman aşımına uğradı.')
+        raise
 
 
 class BotApplication(Application):
