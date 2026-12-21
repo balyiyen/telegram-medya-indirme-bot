@@ -9,7 +9,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-UPLOAD_LIMIT = 50_000_000
+# Cloud Bot API 50 MB ile sınırlı; yerel Bot API sunucusunda 2000 MB'a kadar gönderilebilir.
+UPLOAD_LIMIT = int(os.getenv('YEB_UPLOAD_LIMIT', '50000000'))
 AUDIO_RATE = 16_000
 SOURCES = {
     'youtube.com': '(?i).*youtube.*',
@@ -36,6 +37,8 @@ class Quality:
     estimated: bool = False
     streams: int = 1
     mp3: bool = False
+    kind: str = 'video'
+    count: int = 0
 
 
 def source_for(url):
@@ -159,15 +162,41 @@ async def run_ytdlp(url, *args, on_progress=None):
 
 
 async def inspect(url):
-    async with asyncio.timeout(60):
-        lines = await run_ytdlp(url, '--dump-json')
+    try:
+        async with asyncio.timeout(60):
+            lines = await run_ytdlp(url, '--dump-json')
+    except MediaError:
+        if gallery_supported(url):
+            return await inspect_photos(url)
+        raise
     if not lines:
+        if gallery_supported(url):
+            return await inspect_photos(url)
         raise MediaError('Bağlantıda indirilebilir içerik bulunamadı.')
     info = json.loads(lines[0])
-    return info.get('title') or 'Medya', qualities(info)
+    options = qualities(info)
+    if not options and gallery_supported(url):
+        return await inspect_photos(url)
+    return info.get('title') or 'Medya', options
+
+
+async def inspect_photos(url):
+    async with asyncio.timeout(60):
+        text = await run_gallery(url, '-g', '-s', '--range', f'1-{GALLERY_LIMIT}')
+    links = [line.strip() for line in text.splitlines() if line.strip().startswith('http')]
+    if not links:
+        raise MediaError('Bağlantıda indirilebilir içerik bulunamadı.')
+    count = min(len(links), GALLERY_LIMIT)
+    if count > 1:
+        label = f'📷 {count} fotoğraf'
+    else:
+        label = '📷 Fotoğraf'
+    return label, [Quality(label, '', None, True, kind='photos', count=count)]
 
 
 async def download(url, quality, directory, on_progress):
+    if quality.kind == 'photos':
+        return await download_photos(url, directory, quality.count or GALLERY_LIMIT)
     postprocess = ('-x', '--audio-format', 'mp3', '--audio-quality', '128K') if quality.mp3 else ()
     async with asyncio.timeout(600):
         lines = await run_ytdlp(
@@ -178,10 +207,64 @@ async def download(url, quality, directory, on_progress):
             *postprocess, on_progress=on_progress,
         )
     if not lines:
-        raise MediaError('Dosya indirilemedi veya Telegram’ın 50 MB sınırını aşıyor.')
+        raise MediaError('Dosya indirilemedi veya Telegram boyut sınırını aşıyor.')
     path = Path(lines[-1]).resolve()
     if path.parent != directory.resolve() or not path.is_file():
         raise MediaError('İndirilen dosya bulunamadı.')
     if path.stat().st_size > UPLOAD_LIMIT:
-        raise MediaError('Dosya 50 MB sınırını aştı. Daha düşük kaliteyi dene.')
+        raise MediaError('Dosya Telegram boyut sınırını aştı. Daha düşük kaliteyi dene.')
     return path
+
+
+GALLERY_SOURCES = ('instagram.com', 'x.com', 'twitter.com', 'facebook.com')
+GALLERY_LIMIT = 10
+
+
+def gallery_supported(url):
+    try:
+        host = urlsplit(url).hostname or ''
+    except ValueError:
+        return False
+    return any(host == domain or host.endswith('.' + domain) for domain in GALLERY_SOURCES)
+
+
+async def run_gallery(url, *args):
+    env = os.environ.copy()
+    for name in ('TELEGRAM_BOT_TOKEN', 'FASTSAVER_API_KEY'):
+        env.pop(name, None)
+    env['PYTHONIOENCODING'] = 'utf-8'
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, '-m', 'gallery_dl', '--config-ignore', '-q', *args, '--', url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        limit=8 * 1024 * 1024, env=env,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+    )
+    try:
+        output, _ = await process.communicate()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
+    text = output.decode('utf-8', errors='replace')
+    if process.returncode != 0:
+        raise MediaError('Bu gönderideki fotoğraflara erişilemedi.')
+    return text
+
+
+async def download_photos(url, directory, count=GALLERY_LIMIT):
+    async with asyncio.timeout(600):
+        await run_gallery(
+            url, '-D', str(directory), '--range', f'1-{count}',
+            '--windows-filenames', '-o', 'foto_%(num)03d.%(extension)s',
+        )
+    paths = sorted(
+        (item for item in directory.iterdir() if item.is_file()),
+        key=lambda item: item.name,
+    )
+    if not paths:
+        raise MediaError('Fotoğraflar indirilemedi.')
+    for path in paths:
+        if path.stat().st_size > UPLOAD_LIMIT:
+            raise MediaError('Fotoğraf Telegram boyut sınırını aştı.')
+    return paths
+

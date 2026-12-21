@@ -2,20 +2,28 @@ import asyncio
 import logging
 import os
 import re
-import tempfile
 import time
 import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji, Update
+from telegram import (
+    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+    InputMediaVideo, ReactionTypeEmoji, Update,
+)
 from telegram.error import TelegramError, TimedOut
-from telegram.ext import Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, MessageHandler, TypeHandler, filters
+from telegram.ext import (
+    Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler,
+    MessageHandler, TypeHandler, filters,
+)
 
 import error_alerts
 import group_welcome
 import maintenance
 import media
+import settings
+import storage
+import texts
 
 
 load_dotenv()
@@ -26,6 +34,7 @@ log = logging.getLogger('yeb')
 MAX_DOWNLOADS = 2
 AUTO_SELECT_SECONDS = 30
 URL_PATTERN = re.compile(r'https?://\S+')
+SUPPORT_URL = 'https://t.me/yeb_dbm'
 jobs = {}
 owners = {}
 menus = {}
@@ -34,18 +43,18 @@ running = {}
 slots = asyncio.Semaphore(MAX_DOWNLOADS)
 
 
-def size_text(size, estimated):
-    if size is None:
-        return 'boyut bilinmiyor'
-    prefix = '~' if estimated else ''
-    return f'{prefix}{size / 1_000_000:.1f} MB'
+def lang(chat_id):
+    return settings.language(chat_id)
 
 
-SUPPORT_URL = 'https://t.me/yeb_dbm'
+def limit_text():
+    return f'{media.UPLOAD_LIMIT / 1_000_000:.0f} MB'
 
 
-def support_markup():
-    return InlineKeyboardMarkup([[InlineKeyboardButton('Destek', url=SUPPORT_URL)]])
+def support_markup(language='tr'):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(texts.t(language, 'support.button'), url=SUPPORT_URL),
+    ]])
 
 
 async def react(message, emoji):
@@ -55,31 +64,120 @@ async def react(message, emoji):
         pass
 
 
+def settings_text(chat_id, user_id):
+    language = lang(chat_id)
+    groups = [g for g in settings.groups_for(user_id) if g['id'] != chat_id]
+    lines = [
+        texts.t(language, 'settings.title'),
+        '',
+        texts.t(language, 'settings.current', name=texts.language_name(language)),
+        '',
+        texts.t(language, 'settings.groups') if groups else texts.t(language, 'settings.no_groups'),
+    ]
+    buttons = [[
+        InlineKeyboardButton(texts.language_name('tr'), callback_data=f'lang:tr:{chat_id}'),
+        InlineKeyboardButton(texts.language_name('en'), callback_data=f'lang:en:{chat_id}'),
+    ]]
+    for group in groups:
+        buttons.append([InlineKeyboardButton(
+            f'⚙️ {group["title"][:40]}', callback_data=f'grp:{group["id"]}',
+        )])
+    buttons.append([InlineKeyboardButton(texts.t(language, 'settings.support'), url=SUPPORT_URL)])
+    return '\n'.join(lines), InlineKeyboardMarkup(buttons)
+
+
 async def start(update, context):
-    chat_type = update.effective_chat.type
+    chat_id = update.effective_chat.id
+    language = lang(chat_id)
     if context.args == ['ayarlar']:
-        if chat_type != 'private':
+        if update.effective_chat.type != 'private':
+            await update.message.reply_text(texts.t(language, 'settings.dm_only'))
             return
-        await update.message.reply_text(
-            '⚙️ Ayarlar\n\n'
-            'Şimdilik varsayılan ayarlar geçerli: Türkçe dil, en yüksek uygun kalite önerilir.\n'
-            'Grup ayarları ve dil seçimi sonraki sürümde buraya eklenecek.\n'
-            'Destek: https://t.me/yeb_dbm'
-        )
+        text, markup = settings_text(chat_id, update.effective_user.id)
+        await update.message.reply_text(text, reply_markup=markup, parse_mode='HTML')
         return
     if update.effective_chat.type != 'private':
         await update.message.reply_text(
-            'Herkese açık bir video bağlantısı gönder; kalite menüsünü buraya çıkarırım.\n'
-            'YouTube, Instagram, TikTok, X, Facebook ve PeerTube destekleniyor.',
-            reply_markup=support_markup(),
+            texts.t(language, 'start.group'),
+            reply_markup=support_markup(language),
             disable_web_page_preview=True,
         )
         return
     await update.message.reply_text(
-        'Herkese açık bir video bağlantısı gönder. Kaliteyi seçince indirme başlar.\n'
-        'YouTube, Instagram, TikTok, X, Facebook ve Blender PeerTube destekleniyor.\n'
-        'Destek: https://t.me/yeb_dbm'
+        texts.t(language, 'start.private'),
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(texts.t(language, 'settings.title'), callback_data=f'menu:{chat_id}'),
+            InlineKeyboardButton(texts.t(language, 'settings.support'), url=SUPPORT_URL),
+        ]]),
+        disable_web_page_preview=True,
     )
+
+
+async def on_menu(update, context):
+    query = update.callback_query
+    data = query.data
+    chat_type = update.effective_chat.type
+    if data.startswith('menu:'):
+        language = lang(update.effective_chat.id)
+        if chat_type != 'private':
+            await query.answer(texts.t(language, 'settings.dm_only'), show_alert=True)
+            return
+        await query.answer()
+        text, markup = settings_text(update.effective_chat.id, query.from_user.id)
+        try:
+            await query.edit_message_text(text, reply_markup=markup, parse_mode='HTML')
+        except TelegramError:
+            pass
+        return
+    if data.startswith('grp:'):
+        language = lang(update.effective_chat.id)
+        target = int(data.split(':', 1)[1])
+        if chat_type != 'private' or not any(
+            g['id'] == target for g in settings.groups_for(query.from_user.id)
+        ):
+            await query.answer(texts.t(language, 'settings.only_adder'), show_alert=True)
+            return
+        await query.answer()
+        target_language = lang(target)
+        text = texts.t(target_language, 'settings.group_title',
+                       group=settings.title(target) or str(target),
+                       name=texts.language_name(target_language))
+        markup = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(texts.language_name('tr'), callback_data=f'lang:tr:{target}'),
+                InlineKeyboardButton(texts.language_name('en'), callback_data=f'lang:en:{target}'),
+            ],
+            [InlineKeyboardButton(texts.t(language, 'settings.back'),
+                                  callback_data=f'menu:{update.effective_chat.id}')],
+        ])
+        try:
+            await query.edit_message_text(text, reply_markup=markup, parse_mode='HTML')
+        except TelegramError:
+            pass
+        return
+    if data.startswith('lang:'):
+        language = lang(update.effective_chat.id)
+        _, code, raw_id = data.split(':', 2)
+        target = int(raw_id)
+        if chat_type != 'private':
+            await query.answer(texts.t(language, 'settings.dm_only'), show_alert=True)
+            return
+        if target != update.effective_chat.id:
+            allowed = any(g['id'] == target for g in settings.groups_for(query.from_user.id))
+            if not allowed and target < 0:
+                allowed = await is_chat_admin(target, query.from_user.id, context.bot)
+            if not allowed:
+                await query.answer(texts.t(language, 'settings.only_adder'), show_alert=True)
+                return
+        settings.set_language(target, code)
+        await query.answer(texts.t(lang(target), 'settings.saved', name=texts.language_name(code)))
+        text, markup = settings_text(update.effective_chat.id, query.from_user.id)
+        try:
+            await query.edit_message_text(text, reply_markup=markup, parse_mode='HTML')
+        except TelegramError:
+            pass
+        return
+    await query.answer()
 
 
 async def on_message(update, context):
@@ -98,7 +196,7 @@ async def on_message(update, context):
     if not urls:
         # Sohbet gruplarında desteklenmeyen her bağlantıya cevap yazıp sohbeti doldurma.
         if chat_type == 'private' and URL_PATTERN.search(text):
-            await message.reply_text('Bu sitedeki bağlantı bu sürümde desteklenmiyor.')
+            await message.reply_text(texts.t(lang(update.effective_chat.id), 'error.unsupported'))
         return
     if chat_type != 'private' and not message.from_user:
         return
@@ -109,7 +207,8 @@ async def on_message(update, context):
 
 
 async def offer(context, message, url):
-    status = await message.reply_text('🔍 Bağlantı inceleniyor…', do_quote=True)
+    language = lang(message.chat_id)
+    status = await message.reply_text(texts.t(language, 'menu.inspecting'), do_quote=True)
     try:
         async with slots:
             title, options = await media.inspect(url)
@@ -121,35 +220,36 @@ async def offer(context, message, url):
     except TimeoutError as error:
         await error_alerts.report(message.get_bot(), 'Bağlantı analizi zaman aşımına uğradı', error)
         await react(message, None)
-        await status.edit_text('⚠️ Bağlantı zaman aşımına uğradı. Tekrar dene.')
+        await status.edit_text(texts.t(language, 'error.inspect_timeout'))
         return
     except Exception as error:
         await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error)
         await react(message, None)
-        await status.edit_text('⚠️ Bağlantı çözümlenemedi.')
+        await status.edit_text(texts.t(language, 'error.inspect'))
         return
     if not options:
         await react(message, None)
-        await status.edit_text('⚠️ Telegram’a gönderilebilecek uygun kalite bulunamadı (50 MB sınırı).')
+        await status.edit_text(texts.t(language, 'menu.none', limit=limit_text()))
         return
     job_id = uuid.uuid4().hex[:8]
     title = title[:500]
     jobs[job_id] = (message, url, title, options)
     owners[job_id] = message.from_user.id if message.from_user else None
     while len(jobs) > 200:
-        oldest = next(iter(jobs))
-        clear_menu(oldest)
+        clear_menu(next(iter(jobs)))
     buttons = [
         [InlineKeyboardButton(
-            f'{"⭐ " if index == 0 else ""}{q.label} · {size_text(q.size, q.estimated)}',
+            f'{"⭐ " if index == 0 else ""}'
+            + (texts.t(language, 'photos.many', count=option.count) if option.kind == 'photos'
+               else f'{option.label} · {texts.size_text(option.size, option.estimated, language)}'),
             callback_data=f'd:{job_id}:{index}',
         )]
-        for index, q in enumerate(options)
+        for index, option in enumerate(options)
     ]
-    buttons.extend(cancel_markup(job_id).inline_keyboard)
+    buttons.extend(cancel_markup(job_id, language).inline_keyboard)
     try:
         await status.edit_text(
-            f'🎬 {title}\n\nKalite seç · {AUTO_SELECT_SECONDS} sn içinde seçilmezse en iyi kaliteyle indirilir:',
+            f'🎬 {title}\n\n' + texts.t(language, 'menu.choose', seconds=AUTO_SELECT_SECONDS),
             reply_markup=InlineKeyboardMarkup(buttons),
             disable_web_page_preview=True,
         )
@@ -180,7 +280,7 @@ async def menu_timeout(context, job_id):
         return
     clear_menu(job_id, drop_owner=False)
     source, url, title, options = job
-    best = next((q for q in options if not q.mp3), options[0])
+    best = next((option for option in options if option.kind == 'video'), options[0])
     log.info('Kalite seçilmedi — en iyi kalite otomatik seçildi (%s) / %s', best.label, job_id)
     cancel = asyncio.Event()
     task = context.application.create_task(
@@ -189,8 +289,10 @@ async def menu_timeout(context, job_id):
     running[job_id] = (task, cancel)
 
 
-def cancel_markup(job_id):
-    return InlineKeyboardMarkup([[InlineKeyboardButton('❌ İptal', callback_data=f'x:{job_id}:cancel')]])
+def cancel_markup(job_id, language='tr'):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(texts.t(language, 'menu.cancel'), callback_data=f'x:{job_id}:cancel'),
+    ]])
 
 
 async def is_chat_admin(chat_id, user_id, bot):
@@ -208,6 +310,7 @@ def job_owner(job_id):
 async def on_button(update, context):
     query = update.callback_query
     action, job_id, value = query.data.split(':', 2)
+    language = lang(update.effective_chat.id)
     active = running.get(job_id)
     if active:
         task, cancel = active
@@ -217,35 +320,34 @@ async def on_button(update, context):
             allowed = await is_chat_admin(update.effective_chat.id, query.from_user.id, context.bot)
         if action == 'x' and not task.done() and allowed:
             cancel.set()
-            await query.answer('İptal ediliyor…')
+            await query.answer(texts.t(language, 'menu.cancelling'))
         elif action == 'x' and not task.done():
-            await query.answer('Bu indirmeyi yalnızca başlatan kişi iptal edebilir.')
+            await query.answer(texts.t(language, 'menu.cancel_owner_only'))
         else:
-            await query.answer('Bu işlem zaten başladı.')
+            await query.answer(texts.t(language, 'menu.already'))
         return
     job = jobs.get(job_id)
     if not job:
-        await query.answer('Bu seçim artık geçerli değil. Bağlantıyı yeniden gönder.')
+        await query.answer(texts.t(language, 'menu.expired'))
         return
     source, url, title, options = job
     owner = job_owner(job_id)
     if owner is not None and owner != query.from_user.id:
-        if update.effective_chat.type in ('group', 'supergroup') and await is_chat_admin(
+        allowed = update.effective_chat.type in ('group', 'supergroup') and await is_chat_admin(
             update.effective_chat.id, query.from_user.id, context.bot
-        ):
-            pass
-        else:
-            await query.answer('Kaliteyi yalnızca bağlantıyı gönderen kişi (veya grup yöneticisi) seçebilir.')
+        )
+        if not allowed:
+            await query.answer(texts.t(language, 'menu.owner_only'))
             return
     if query.message is None:
-        await query.answer('Bu mesaj artık erişilebilir değil. Bağlantıyı yeniden gönder.', show_alert=True)
+        await query.answer(texts.t(language, 'menu.unreachable'), show_alert=True)
         return
     await query.answer()
     if action == 'x':
         clear_menu(job_id)
         await react(source, None)
         try:
-            await query.edit_message_text('İptal edildi.')
+            await query.edit_message_text(texts.t(language, 'menu.cancelled'))
         except TelegramError:
             pass
         return
@@ -261,10 +363,11 @@ async def on_button(update, context):
 
 
 async def process(status, source, url, title, quality, job_id, cancel, auto=False):
-    markup = cancel_markup(job_id)
+    language = lang(status.chat_id)
+    markup = cancel_markup(job_id, language)
     last_edit = time.monotonic()
     percentages = {}
-    prefix = f'🎯 En iyi kalite seçildi ({quality.label})\n\n' if auto else ''
+    prefix = texts.t(language, 'job.auto', label=quality.label) if auto else ''
 
     async def show(text, keyboard=None):
         try:
@@ -278,30 +381,35 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
         if cancel.is_set() or time.monotonic() - last_edit < 2:
             return
         last_edit = time.monotonic()
-        total = min(100, sum(percentages.values()) / quality.streams)
-        await show(f'{prefix}⬇️ {title}\n\n%{total:.0f}', markup)
+        total = min(100, sum(percentages.values()) / max(1, quality.streams))
+        await show(prefix + texts.t(language, 'job.downloading', title=title, percent=f'{total:.0f}'), markup)
+
+    directory = storage.folder(job_id)
 
     async def work():
         async with slots:
-            with tempfile.TemporaryDirectory(prefix='yeb-') as directory:
-                await show(f'{prefix}⬇️ {title}\n\n%0', markup)
-                path = await media.download(url, quality, Path(directory), on_progress)
-                await show(f'{prefix}📤 {title}\n\nGönderiliyor…')
-                await send(status.get_bot(), status.chat_id, path, title, quality.mp3)
+            try:
+                await show(prefix + texts.t(language, 'job.downloading', title=title, percent='0'), markup)
+                path = await media.download(url, quality, directory, on_progress)
+                await show(prefix + texts.t(language, 'job.uploading', title=title))
+                await send(status.get_bot(), status.chat_id, path, title, quality, language)
+                storage.touch(job_id)
+            finally:
+                storage.remove(job_id)
 
     try:
-        await show(f'{prefix}⏳ {title}\n\nSırada…', markup)
+        await show(prefix + texts.t(language, 'job.queued', title=title), markup)
         worker = asyncio.create_task(work())
         cancellation = asyncio.create_task(cancel.wait())
         try:
             done, _ = await asyncio.wait((worker, cancellation), return_when=asyncio.FIRST_COMPLETED)
             if worker in done:
                 await worker
-                await show(f'✅ {title}')
+                await show(texts.t(language, 'job.done', title=title))
             else:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
-                await show('İptal edildi.')
+                await show(texts.t(language, 'job.cancelled'))
         finally:
             cancellation.cancel()
             if not worker.done():
@@ -312,27 +420,38 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
         await show(f'⚠️ {error}')
     except TimeoutError as error:
         await error_alerts.report(status.get_bot(), 'İndirme zaman aşımına uğradı', error)
-        await show('⚠️ İndirme zaman aşımına uğradı. Tekrar dene.')
+        await show(texts.t(language, 'error.download_timeout'))
     except TelegramError as error:
         await error_alerts.report(status.get_bot(), 'Telegram dosya gönderimi başarısız', error)
-        await show('⚠️ Telegram gönderimi başarısız. Daha düşük kaliteyi deneyebilirsin.')
+        await show(texts.t(language, 'error.send'))
     except Exception as error:
         await error_alerts.report(status.get_bot(), 'İndirme sırasında hata oluştu', error)
-        await show('⚠️ İndirme sırasında bir hata oluştu.')
+        await show(texts.t(language, 'error.download'))
     finally:
         running.pop(job_id, None)
         owners.pop(job_id, None)
         await react(source, None)
+        for removed in await asyncio.to_thread(storage.enforce, skip=(job_id,)):
+            log.info('Depolama sınırı — eski iş silindi / %s', removed)
 
 
 SEND_TIMEOUT = 600
+ALBUM_LIMIT = 10
 
 
-async def send(bot, chat_id, path, title, is_audio):
+async def send(bot, chat_id, path, title, quality, language='tr'):
     caption = title[:1000]
+    if isinstance(path, (list, tuple)):
+        await send_album(bot, chat_id, path, caption)
+        return
 
     async def deliver():
-        if is_audio:
+        if quality.kind == 'photos':
+            return await bot.send_photo(
+                chat_id, path, caption=caption,
+                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+            )
+        if quality.mp3:
             return await bot.send_audio(
                 chat_id, path, title=title[:64], caption=caption,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
@@ -359,6 +478,32 @@ async def send(bot, chat_id, path, title, is_audio):
         raise
 
 
+async def send_album(bot, chat_id, paths, caption):
+    photos = [p for p in paths if p.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp')][:ALBUM_LIMIT]
+    if not photos:
+        for path in paths[:ALBUM_LIMIT]:
+            await bot.send_document(
+                chat_id, path, caption=caption,
+                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+            )
+        return
+    item_class = InputMediaPhoto
+    if any(p.suffix.lower() in ('.mp4', '.mov') for p in paths[:ALBUM_LIMIT]):
+        item_class = InputMediaVideo
+    media_items = [
+        item_class(path, caption=caption if index == 0 else None)
+        for index, path in enumerate(paths[:ALBUM_LIMIT])
+    ]
+    try:
+        await bot.send_media_group(
+            chat_id, media_items,
+            read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+        )
+    except TimedOut:
+        log.warning('Telegram albüm gönderimi zaman aşımına uğradı.')
+        raise
+
+
 class BotApplication(Application):
     async def start(self):
         await super().start()
@@ -376,26 +521,34 @@ async def post_init(application):
         log.warning('Komut listesi ayarlanamadı.')
 
 
-def main():
-    error_alerts.configure()
-    token = os.getenv('TELEGRAM_BOT_TOKEN')
-    if not token:
-        log.error('Telegram bot tokenı ayarlanmamış.')
-        raise SystemExit('.env içinde TELEGRAM_BOT_TOKEN boş.')
-    application = (
+def build_application(token):
+    builder = (
         Application.builder().token(token)
         .application_class(BotApplication)
         .post_init(post_init)
         .read_timeout(30).write_timeout(300).connect_timeout(30).pool_timeout(30)
         .get_updates_read_timeout(30)
-        .build()
     )
+    base_url = os.getenv('YEB_API_URL')
+    if base_url:
+        builder = builder.base_url(base_url).base_file_url(
+            os.getenv('YEB_FILE_URL', base_url.replace('/bot', '/file/bot')),
+        ).local_mode(True)
+    return builder.build()
+
+
+def register_handlers(application):
     application.add_handler(TypeHandler(Update, maintenance.guard), group=-2)
     application.add_handler(CommandHandler(['start', 'help', 'yardim'], start))
     application.add_handler(ChatMemberHandler(group_welcome.welcome, ChatMemberHandler.MY_CHAT_MEMBER), group=-1)
     application.add_handler(CommandHandler('logbagla', error_alerts.pair, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler('logtest', error_alerts.test_alert, filters=filters.ChatType.PRIVATE))
-    application.add_handler(CallbackQueryHandler(on_button, pattern=r'^(?:d:[a-f0-9]{8}:[0-9]|x:[a-f0-9]{8}:cancel)$'))
+    application.add_handler(CallbackQueryHandler(
+        on_menu, pattern=r'^(?:menu:-?\d+|grp:-?\d+|lang:(?:tr|en):-?\d+)$',
+    ))
+    application.add_handler(CallbackQueryHandler(
+        on_button, pattern=r'^(?:d:[a-f0-9]{8}:[0-9]|x:[a-f0-9]{8}:cancel)$',
+    ))
     application.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_message,
     ))
@@ -404,6 +557,16 @@ def main():
         & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message,
     ))
     application.add_error_handler(error_alerts.on_error)
+
+
+def main():
+    error_alerts.configure()
+    token = os.getenv('TELEGRAM_BOT_TOKEN')
+    if not token:
+        log.error('Telegram bot tokenı ayarlanmamış.')
+        raise SystemExit('.env içinde TELEGRAM_BOT_TOKEN boş.')
+    application = build_application(token)
+    register_handlers(application)
     try:
         application.run_polling(allowed_updates=maintenance.ALLOWED_UPDATES)
     except Exception as error:

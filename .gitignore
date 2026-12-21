@@ -6,3 +6,7 @@
 /.log-owner.tmp
 /.maintenance
 /.maintenance.tmp
+/.settings.json
+/.settings.tmp
+/cache/
+/botapi/
