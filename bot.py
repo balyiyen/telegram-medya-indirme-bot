@@ -41,6 +41,13 @@ def size_text(size, estimated):
     return f'{prefix}{size / 1_000_000:.1f} MB'
 
 
+SUPPORT_URL = 'https://t.me/yeb_dbm'
+
+
+def support_markup():
+    return InlineKeyboardMarkup([[InlineKeyboardButton('Destek', url=SUPPORT_URL)]])
+
+
 async def react(message, emoji):
     try:
         await message.set_reaction([ReactionTypeEmoji(emoji)] if emoji else [])
@@ -63,8 +70,9 @@ async def start(update, context):
     if update.effective_chat.type != 'private':
         await update.message.reply_text(
             'Herkese açık bir video bağlantısı gönder; kalite menüsünü buraya çıkarırım.\n'
-            'YouTube, Instagram, TikTok, X, Facebook ve PeerTube destekleniyor.\n'
-            'Destek: https://t.me/yeb_dbm'
+            'YouTube, Instagram, TikTok, X, Facebook ve PeerTube destekleniyor.',
+            reply_markup=support_markup(),
+            disable_web_page_preview=True,
         )
         return
     await update.message.reply_text(
