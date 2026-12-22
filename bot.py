@@ -592,8 +592,11 @@ ALBUM_LIMIT = 10
 async def send(bot, chat_id, path, title, quality, language='tr'):
     caption = title[:1000]
     if isinstance(path, (list, tuple)):
-        await send_album(bot, chat_id, path, caption)
-        return
+        if len(path) == 1:
+            path = path[0]
+        else:
+            await send_album(bot, chat_id, path, caption)
+            return
 
     async def deliver():
         if quality.kind == 'photos':
@@ -637,11 +640,10 @@ async def send_album(bot, chat_id, paths, caption):
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         return
-    item_class = InputMediaPhoto
-    if any(p.suffix.lower() in ('.mp4', '.mov') for p in paths[:ALBUM_LIMIT]):
-        item_class = InputMediaVideo
     media_items = [
-        item_class(path, caption=caption if index == 0 else None)
+        (InputMediaVideo if path.suffix.lower() in ('.mp4', '.mov', '.webm') else InputMediaPhoto)(
+            path, caption=caption if index == 0 else None,
+        )
         for index, path in enumerate(paths[:ALBUM_LIMIT])
     ]
     try:
