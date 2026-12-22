@@ -208,7 +208,7 @@ async def inspect_photos(url):
         label = '📷 Fotoğraf'
     options = [Quality(label, '', None, True, kind='photos', count=count)]
     if any(f'.{ext}' in AUDIO_EXTENSIONS for ext in extensions):
-        options.append(Quality('🎵 Müzikli video', '', None, True, kind='slideshow', count=count))
+        options.append(Quality('🎬 Video', '', None, True, kind='slideshow', count=count))
     return label, options
 
 

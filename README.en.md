@@ -15,7 +15,7 @@ A Telegram bot: analyse any public media link, get quality/size buttons, and rec
 
 - **Link analysis:** YouTube, Instagram, TikTok, X/Twitter, Facebook and PeerTube (as far as `yt-dlp` supports them).
 - **Quality buttons:** Size (exact or estimated) for every quality, with ⭐ on the highest suitable one. If nothing is picked within 30 seconds, the best video quality starts automatically.
-- **Media type:** Video as a playable Telegram video when possible, photos as photos, multiple photos as an album, audio as MP3 where suitable. TikTok photo posts with a song also offer a “🎵 Müzikli video” (music video) option: the photos are turned into a video with the song via FFmpeg.
+- **Media type:** Video as a playable Telegram video when possible, photos as photos, multiple photos as an album, audio as MP3 where suitable. TikTok photo posts with a song also offer a “🎬 Video” option: the photos are turned into a video with the song via FFmpeg.
 - **Progress and cancel:** Percentage while downloading; cancel while queued or running.
 - **👀 reaction:** Added to your message the moment a supported link is detected.
 - **Single item:** Even playlist or channel links yield only the first item.
