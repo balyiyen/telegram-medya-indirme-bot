@@ -8,8 +8,9 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telegram import (
-    BotCommand, Chat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
-    InputMediaVideo, MessageOriginChannel, MessageOriginChat, ReactionTypeEmoji, Update,
+    BotCommand, Chat, InlineKeyboardButton, InlineKeyboardMarkup,
+    InputMediaPhoto, InputMediaVideo, MessageOriginChannel, MessageOriginChat,
+    ReactionTypeEmoji, Update,
 )
 from telegram.error import TelegramError, TimedOut
 from telegram.helpers import create_deep_linked_url
@@ -572,7 +573,8 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
         await error_alerts.report(status.get_bot(), 'İndirme zaman aşımına uğradı', error, url=url)
         await show(texts.t(language, 'error.download_timeout'))
     except TelegramError as error:
-        await error_alerts.report(status.get_bot(), 'Telegram dosya gönderimi başarısız', error, url=url)
+        await error_alerts.report(status.get_bot(), 'Telegram dosya gönderimi başarısız', error,
+                                  url=url, detail=str(error))
         await show(texts.t(language, 'error.send'))
     except Exception as error:
         await error_alerts.report(status.get_bot(), 'İndirme sırasında hata oluştu', error, url=url)
@@ -640,20 +642,32 @@ async def send_album(bot, chat_id, paths, caption):
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         return
-    media_items = [
-        (InputMediaVideo if path.suffix.lower() in ('.mp4', '.mov', '.webm') else InputMediaPhoto)(
-            path, caption=caption if index == 0 else None,
-        )
-        for index, path in enumerate(paths[:ALBUM_LIMIT])
-    ]
+    handles = []
     try:
-        await bot.send_media_group(
-            chat_id, media_items,
-            read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
-        )
-    except TimedOut:
-        log.warning('Telegram albüm gönderimi zaman aşımına uğradı.')
-        raise
+        media_items = []
+        for index, path in enumerate(paths[:ALBUM_LIMIT]):
+            # InputMedia yolları file:// URI'ye çevirir; yerel Bot API olmadan bu reddedilir.
+            handle = path.open('rb')
+            handles.append(handle)
+            item_class = (
+                InputMediaVideo if path.suffix.lower() in ('.mp4', '.mov', '.webm')
+                else InputMediaPhoto
+            )
+            media_items.append(item_class(
+                handle, filename=path.name,
+                caption=caption if index == 0 else None,
+            ))
+        try:
+            await bot.send_media_group(
+                chat_id, media_items,
+                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+            )
+        except TimedOut:
+            log.warning('Telegram albüm gönderimi zaman aşımına uğradı.')
+            raise
+    finally:
+        for handle in handles:
+            handle.close()
 
 
 class BotApplication(Application):
