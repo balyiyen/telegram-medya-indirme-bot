@@ -330,6 +330,9 @@ async def offer(context, message, url):
     owners[job_id] = message.from_user.id if message.from_user else None
     while len(jobs) > 200:
         clear_menu(next(iter(jobs)))
+    # VideoslideShow'ı öne al: kullanıcıların video seçeneğini (⭐) varsayılan yap
+    if len(options) > 1:
+        options = [options[-1]] + options[:-1]
     buttons = [
         [InlineKeyboardButton(
             f'{"⭐ " if index == 0 else ""}'
