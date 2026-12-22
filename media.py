@@ -2,8 +2,10 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -187,24 +189,34 @@ async def inspect(url):
 
 
 async def inspect_photos(url):
-    async with asyncio.timeout(60):
-        text = await run_gallery(
-            url, '-G', '-s', '--filter', GALLERY_FILTER, '--range', f'1-{GALLERY_LIMIT}',
-        )
-    links = [line.strip() for line in text.splitlines() if line.strip().startswith('http')]
-    if not links:
+    scratch = Path(tempfile.mkdtemp(prefix='yeb-inspect-'))
+    try:
+        async with asyncio.timeout(60):
+            text = await run_gallery(
+                url, '-D', str(scratch), '-N', '{extension}', '--range', f'1-{GALLERY_LIMIT}',
+            )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    extensions = [line.strip().lower().lstrip('.') for line in text.splitlines() if line.strip()]
+    items = [ext for ext in extensions if f'.{ext}' not in AUDIO_EXTENSIONS]
+    if not items:
         raise MediaError('Bağlantıda indirilebilir içerik bulunamadı.')
-    count = min(len(links), GALLERY_LIMIT)
+    count = min(len(items), GALLERY_LIMIT)
     if count > 1:
         label = f'📷 {count} fotoğraf'
     else:
         label = '📷 Fotoğraf'
-    return label, [Quality(label, '', None, True, kind='photos', count=count)]
+    options = [Quality(label, '', None, True, kind='photos', count=count)]
+    if any(f'.{ext}' in AUDIO_EXTENSIONS for ext in extensions):
+        options.append(Quality('🎵 Müzikli video', '', None, True, kind='slideshow', count=count))
+    return label, options
 
 
 async def download(url, quality, directory, on_progress):
     if quality.kind == 'photos':
         return await download_photos(url, directory, quality.count or GALLERY_LIMIT)
+    if quality.kind == 'slideshow':
+        return await download_slideshow(url, directory, quality.count or GALLERY_LIMIT)
     postprocess = ('-x', '--audio-format', 'mp3', '--audio-quality', '128K') if quality.mp3 else ()
     async with asyncio.timeout(600):
         lines = await run_ytdlp(
@@ -229,6 +241,12 @@ GALLERY_LIMIT = 10
 # TikTok fotoğraf (photo/slideshow) gönderileri: yt-dlp yalnızca videoyu çözer, fotoğrafları gallery-dl alır.
 TIKTOK_PHOTO = re.compile(r'tiktok\.com/(?:@[^/]+/)?photo/', re.IGNORECASE)
 GALLERY_FILTER = "extension in ('jpg', 'jpeg', 'png', 'webp', 'mp4', 'mov', 'webm')"
+IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
+AUDIO_EXTENSIONS = ('.mp3', '.m4a', '.aac', '.opus', '.wav', '.ogg')
+SLIDESHOW_FILTER = (
+    "extension in ('jpg', 'jpeg', 'png', 'webp', 'mp4', 'mov', 'webm', "
+    "'mp3', 'm4a', 'aac', 'opus', 'wav', 'ogg')"
+)
 
 
 def gallery_supported(url):
@@ -266,7 +284,7 @@ async def download_photos(url, directory, count=GALLERY_LIMIT):
     async with asyncio.timeout(600):
         await run_gallery(
             url, '-D', str(directory), '--filter', GALLERY_FILTER, '--range', f'1-{count}',
-            '--windows-filenames', '-o', 'foto_%(num)03d.%(extension)s',
+            '--windows-filenames', '-f', 'foto_{num:03d}.{extension}',
         )
     paths = sorted(
         (item for item in directory.iterdir() if item.is_file()),
@@ -278,4 +296,114 @@ async def download_photos(url, directory, count=GALLERY_LIMIT):
         if path.stat().st_size > UPLOAD_LIMIT:
             raise MediaError('Fotoğraf Telegram boyut sınırını aştı.')
     return paths
+
+
+def _no_window():
+    return subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+
+
+async def run_command(*args, timeout=600):
+    process = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        creationflags=_no_window(),
+    )
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout)
+    except (TimeoutError, asyncio.TimeoutError):
+        if os.name == 'nt':
+            killer = await asyncio.create_subprocess_exec(
+                'taskkill.exe', '/PID', str(process.pid), '/T', '/F',
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                creationflags=_no_window(),
+            )
+            await killer.wait()
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.communicate()
+        raise
+    return process.returncode, output.decode('utf-8', errors='replace')
+
+
+async def audio_duration(path):
+    ffprobe = shutil.which('ffprobe')
+    if not ffprobe:
+        return 0.0
+    try:
+        code, output = await run_command(
+            ffprobe, '-v', 'error', '-show_entries', 'format=duration',
+            '-of', 'default=nw=1:nk=1', str(path), timeout=30,
+        )
+    except TimeoutError:
+        return 0.0
+    if code != 0:
+        return 0.0
+    try:
+        return max(1.0, float(output.strip()))
+    except ValueError:
+        return 0.0
+
+
+async def build_slideshow_video(images, audio, output):
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        raise MediaError('Müzikli video için FFmpeg bulunamadı.')
+    duration = await audio_duration(audio)
+    per_image = duration / len(images) if duration else 3.0
+    args = [ffmpeg, '-y', '-hide_banner', '-loglevel', 'error']
+    for image in images:
+        args += ['-loop', '1', '-t', f'{per_image:.3f}', '-i', str(image)]
+    args += ['-i', str(audio)]
+    chains = [
+        f'[{index}:v]scale=1280:1280:force_original_aspect_ratio=decrease:'
+        f'force_divisible_by=2,setsar=1,fps=30,format=yuv420p[v{index}]'
+        for index in range(len(images))
+    ]
+    if len(images) == 1:
+        video_label = '[v0]'
+    else:
+        inputs = ''.join(f'[v{index}]' for index in range(len(images)))
+        chains.append(f'{inputs}concat=n={len(images)}:v=1:a=0[v]')
+        video_label = '[v]'
+    args += [
+        '-filter_complex', ';'.join(chains),
+        '-map', video_label, '-map', f'{len(images)}:a',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26',
+        '-c:a', 'aac', '-b:a', '128k', '-shortest',
+        '-movflags', '+faststart', str(output),
+    ]
+    try:
+        code, _ = await run_command(*args, timeout=600)
+    except TimeoutError as error:
+        raise MediaError('Müzikli video oluşturma zaman aşımına uğradı.') from error
+    if code != 0 or not output.is_file() or output.stat().st_size == 0:
+        raise MediaError('Müzikli video oluşturulamadı.')
+
+
+async def download_slideshow(url, directory, count=GALLERY_LIMIT):
+    async with asyncio.timeout(900):
+        await run_gallery(
+            url, '-D', str(directory), '--filter', SLIDESHOW_FILTER,
+            '--windows-filenames', '-f', 'foto_{num:03d}.{extension}',
+        )
+        files = sorted(
+            (item for item in directory.iterdir() if item.is_file()),
+            key=lambda item: item.name,
+        )
+        images = [p for p in files if p.suffix.lower() in IMAGE_EXTENSIONS][:count]
+        audios = [p for p in files if p.suffix.lower() in AUDIO_EXTENSIONS]
+        if not images:
+            raise MediaError('Fotoğraflar indirilemedi.')
+        if not audios:
+            raise MediaError('Videonun şarkısı indirilemedi.')
+        for path in images:
+            if path.stat().st_size > UPLOAD_LIMIT:
+                raise MediaError('Fotoğraf Telegram boyut sınırını aştı.')
+        output = directory / 'muzikli_video.mp4'
+        await build_slideshow_video(images, audios[0], output)
+    if output.stat().st_size > UPLOAD_LIMIT:
+        raise MediaError('Müzikli video Telegram boyut sınırını aştı.')
+    return output
 

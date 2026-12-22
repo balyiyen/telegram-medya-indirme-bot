@@ -333,6 +333,7 @@ async def offer(context, message, url):
         [InlineKeyboardButton(
             f'{"⭐ " if index == 0 else ""}'
             + (texts.t(language, 'photos.many', count=option.count) if option.kind == 'photos'
+               else option.label if option.kind == 'slideshow'
                else f'{option.label} · {texts.size_text(option.size, option.estimated, language)}'),
             callback_data=f'd:{job_id}:{index}',
         )]
