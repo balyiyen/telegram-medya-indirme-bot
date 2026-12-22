@@ -38,14 +38,15 @@ def configure():
         log.error('Hata bildirimi alıcı ayarı geçersiz. DM bildirimi kapalı.')
 
 
-def log_error(stage, error):
+def log_error(stage, error, url=None):
     kind = type(error).__name__
     # Exception messages and update data can contain URLs, tokens or user content.
     frames = ' > '.join(
         f'{Path(frame.filename).name}:{frame.lineno} ({frame.name})'
         for frame in traceback.extract_tb(error.__traceback__)[-8:]
     )
-    log.error('%s — %s%s', stage, kind, f' — {frames}' if frames else '')
+    log.error('%s — %s%s%s', stage, kind, f' — {frames}' if frames else '',
+              f' — bağlantı: {url}' if url else '')
     return kind
 
 
@@ -61,13 +62,19 @@ async def send_to_owner(bot, text):
         log.warning('Hata bildirimi DM ile gönderilemedi — %s', type(error).__name__)
 
 
-async def report(bot, stage, error):
+async def report(bot, stage, error, url=None, detail=None):
     global next_alert
-    kind = log_error(stage, error)
+    kind = log_error(stage, error, url)
     now = time.monotonic()
     if owner_id is not None and now >= next_alert:
         next_alert = now + 60
-        await send_to_owner(bot, f'⚠️ Yeb downloader — {stage}\nHata: {kind}\nAyrıntı: logs/bot.log')
+        lines = [f'⚠️ Yeb downloader — {stage}', f'Hata: {kind}']
+        if detail:
+            lines.append(f'Neden: {detail}')
+        if url:
+            lines.append(f'Bağlantı: {url}')
+        lines.append('Ayrıntı: logs/bot.log')
+        await send_to_owner(bot, '\n'.join(lines))
 
 
 async def on_error(update, context):

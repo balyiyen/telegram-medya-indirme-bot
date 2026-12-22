@@ -304,16 +304,18 @@ async def offer(context, message, url):
             title, options = await media.inspect(url)
     except media.MediaError as error:
         log.warning('Medya analizi başarısız — %s', error)
+        await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error,
+                                  url=url, detail=str(error))
         await react(message, None)
         await status.edit_text(f'⚠️ {error}')
         return
     except TimeoutError as error:
-        await error_alerts.report(message.get_bot(), 'Bağlantı analizi zaman aşımına uğradı', error)
+        await error_alerts.report(message.get_bot(), 'Bağlantı analizi zaman aşımına uğradı', error, url=url)
         await react(message, None)
         await status.edit_text(texts.t(language, 'error.inspect_timeout'))
         return
     except Exception as error:
-        await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error)
+        await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error, url=url)
         await react(message, None)
         await status.edit_text(texts.t(language, 'error.inspect'))
         return
@@ -345,7 +347,7 @@ async def offer(context, message, url):
         )
     except TelegramError as error:
         clear_menu(job_id)
-        await error_alerts.report(message.get_bot(), 'Kalite menüsü gönderilemedi', error)
+        await error_alerts.report(message.get_bot(), 'Kalite menüsü gönderilemedi', error, url=url)
         return
     menus[job_id] = status
     timers[job_id] = context.application.create_task(menu_timeout(context, job_id))
@@ -562,15 +564,17 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
             await asyncio.gather(worker, cancellation, return_exceptions=True)
     except media.MediaError as error:
         log.warning('Medya indirme başarısız — %s', error)
+        await error_alerts.report(status.get_bot(), 'Medya indirilemedi', error,
+                                  url=url, detail=str(error))
         await show(f'⚠️ {error}')
     except TimeoutError as error:
-        await error_alerts.report(status.get_bot(), 'İndirme zaman aşımına uğradı', error)
+        await error_alerts.report(status.get_bot(), 'İndirme zaman aşımına uğradı', error, url=url)
         await show(texts.t(language, 'error.download_timeout'))
     except TelegramError as error:
-        await error_alerts.report(status.get_bot(), 'Telegram dosya gönderimi başarısız', error)
+        await error_alerts.report(status.get_bot(), 'Telegram dosya gönderimi başarısız', error, url=url)
         await show(texts.t(language, 'error.send'))
     except Exception as error:
-        await error_alerts.report(status.get_bot(), 'İndirme sırasında hata oluştu', error)
+        await error_alerts.report(status.get_bot(), 'İndirme sırasında hata oluştu', error, url=url)
         await show(texts.t(language, 'error.download'))
     finally:
         running.pop(job_id, None)

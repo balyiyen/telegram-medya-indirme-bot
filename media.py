@@ -162,6 +162,7 @@ async def run_ytdlp(url, *args, on_progress=None):
 
 
 async def inspect(url):
+    photos_first = bool(TIKTOK_PHOTO.search(url))
     try:
         async with asyncio.timeout(60):
             lines = await run_ytdlp(url, '--dump-json')
@@ -173,7 +174,12 @@ async def inspect(url):
         if gallery_supported(url):
             return await inspect_photos(url)
         raise MediaError('Bağlantıda indirilebilir içerik bulunamadı.')
-    info = json.loads(lines[0])
+    try:
+        info = json.loads(lines[0])
+    except ValueError as error:
+        raise MediaError('Bağlantı çözümlenemedi.') from error
+    if photos_first or info.get('_type') == 'playlist' or info.get('entries'):
+        return await inspect_photos(url)
     options = qualities(info)
     if not options and gallery_supported(url):
         return await inspect_photos(url)
@@ -182,7 +188,9 @@ async def inspect(url):
 
 async def inspect_photos(url):
     async with asyncio.timeout(60):
-        text = await run_gallery(url, '-g', '-s', '--range', f'1-{GALLERY_LIMIT}')
+        text = await run_gallery(
+            url, '-G', '-s', '--filter', GALLERY_FILTER, '--range', f'1-{GALLERY_LIMIT}',
+        )
     links = [line.strip() for line in text.splitlines() if line.strip().startswith('http')]
     if not links:
         raise MediaError('Bağlantıda indirilebilir içerik bulunamadı.')
@@ -216,8 +224,11 @@ async def download(url, quality, directory, on_progress):
     return path
 
 
-GALLERY_SOURCES = ('instagram.com', 'x.com', 'twitter.com', 'facebook.com')
+GALLERY_SOURCES = ('instagram.com', 'x.com', 'twitter.com', 'facebook.com', 'tiktok.com')
 GALLERY_LIMIT = 10
+# TikTok fotoğraf (photo/slideshow) gönderileri: yt-dlp yalnızca videoyu çözer, fotoğrafları gallery-dl alır.
+TIKTOK_PHOTO = re.compile(r'tiktok\.com/(?:@[^/]+/)?photo/', re.IGNORECASE)
+GALLERY_FILTER = "extension in ('jpg', 'jpeg', 'png', 'webp', 'mp4', 'mov', 'webm')"
 
 
 def gallery_supported(url):
@@ -254,7 +265,7 @@ async def run_gallery(url, *args):
 async def download_photos(url, directory, count=GALLERY_LIMIT):
     async with asyncio.timeout(600):
         await run_gallery(
-            url, '-D', str(directory), '--range', f'1-{count}',
+            url, '-D', str(directory), '--filter', GALLERY_FILTER, '--range', f'1-{count}',
             '--windows-filenames', '-o', 'foto_%(num)03d.%(extension)s',
         )
     paths = sorted(
