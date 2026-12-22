@@ -541,7 +541,8 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
                 await show(prefix + texts.t(language, 'job.downloading', title=title, percent='0'), markup)
                 path = await media.download(url, quality, directory, on_progress)
                 await show(prefix + texts.t(language, 'job.uploading', title=title))
-                await send(status.get_bot(), status.chat_id, path, title, quality, language)
+                await send(status.get_bot(), status.chat_id, path, title, quality, language,
+                           reply_to=getattr(source, 'message_id', None))
                 storage.touch(job_id)
             finally:
                 storage.remove(job_id)
@@ -591,38 +592,41 @@ SEND_TIMEOUT = 600
 ALBUM_LIMIT = 10
 
 
-async def send(bot, chat_id, path, title, quality, language='tr'):
+async def send(bot, chat_id, path, title, quality, language='tr', reply_to=None):
     caption = title[:1000]
+    reply = {}
+    if reply_to:
+        reply = {'reply_to_message_id': reply_to, 'allow_sending_without_reply': True}
     if isinstance(path, (list, tuple)):
         if len(path) == 1:
             path = path[0]
         else:
-            await send_album(bot, chat_id, path, caption)
+            await send_album(bot, chat_id, path, caption, reply)
             return
 
     async def deliver():
         if quality.kind == 'photos':
             return await bot.send_photo(
-                chat_id, path, caption=caption,
+                chat_id, path, caption=caption, **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         if quality.mp3:
             return await bot.send_audio(
-                chat_id, path, title=title[:64], caption=caption,
+                chat_id, path, title=title[:64], caption=caption, **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         if path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'):
             return await bot.send_photo(
-                chat_id, path, caption=caption,
+                chat_id, path, caption=caption, **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         if path.suffix.lower() == '.mp4':
             return await bot.send_video(
-                chat_id, path, caption=caption, supports_streaming=True,
+                chat_id, path, caption=caption, supports_streaming=True, **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         return await bot.send_document(
-            chat_id, path, caption=caption,
+            chat_id, path, caption=caption, **reply,
             read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
         )
 
@@ -633,12 +637,13 @@ async def send(bot, chat_id, path, title, quality, language='tr'):
         raise
 
 
-async def send_album(bot, chat_id, paths, caption):
+async def send_album(bot, chat_id, paths, caption, reply=None):
+    reply = reply or {}
     photos = [p for p in paths if p.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp')][:ALBUM_LIMIT]
     if not photos:
         for path in paths[:ALBUM_LIMIT]:
             await bot.send_document(
-                chat_id, path, caption=caption,
+                chat_id, path, caption=caption, **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         return
@@ -659,7 +664,7 @@ async def send_album(bot, chat_id, paths, caption):
             ))
         try:
             await bot.send_media_group(
-                chat_id, media_items,
+                chat_id, media_items, **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         except TimedOut:
