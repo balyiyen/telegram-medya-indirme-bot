@@ -241,6 +241,7 @@ async def download(url, quality, directory, on_progress):
             url, '--format', quality.selector, '--max-filesize', str(UPLOAD_LIMIT),
             '--windows-filenames', '-o', str(directory / '%(title).80B.%(ext)s'),
             '--print', 'after_move:filepath', '--newline', '--progress', '--progress-delta', '1',
+            '--concurrent-fragments', '8', '--http-chunk-size', '10M',
             '--progress-template',
             'download:PROGRESS:%(info.format_id)s:%(progress._percent_str)s:'
             '%(progress.downloaded_bytes)s:%(progress.total_bytes)s:'
