@@ -327,13 +327,12 @@ async def offer(context, message, url):
         return
     job_id = uuid.uuid4().hex[:8]
     title = title[:500]
+    # Müzikli fotoğraf gönderilerinde video seçeneğini (⭐) varsayılan yap; diğerlerinde sıra korunur.
+    options = sorted(options, key=lambda option: 0 if option.kind == 'slideshow' else 1)
     jobs[job_id] = (message, url, title, options)
     owners[job_id] = message.from_user.id if message.from_user else None
     while len(jobs) > 200:
         clear_menu(next(iter(jobs)))
-    # VideoslideShow'ı öne al: kullanıcıların video seçeneğini (⭐) varsayılan yap
-    if len(options) > 1:
-        options = [options[-1]] + options[:-1]
     buttons = [
         [InlineKeyboardButton(
             f'{"⭐ " if index == 0 else ""}'
@@ -378,7 +377,9 @@ async def menu_timeout(context, job_id):
         return
     clear_menu(job_id, drop_owner=False)
     source, url, title, options = job
-    best = next((option for option in options if option.kind == 'video'), options[0])
+    best = next(
+        (option for option in options if option.kind == 'video' and not option.mp3), options[0]
+    )
     log.info('Kalite seçilmedi — en iyi kalite otomatik seçildi (%s) / %s', best.label, job_id)
     cancel = asyncio.Event()
     task = context.application.create_task(
