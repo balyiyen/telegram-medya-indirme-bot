@@ -126,6 +126,7 @@ TEXTS = {
     'size.unknown': {'tr': 'boyut bilinmiyor', 'en': 'size unknown'},
     'photos.one': {'tr': '📷 Fotoğraf', 'en': '📷 Photo'},
     'photos.many': {'tr': '📷 {count} fotoğraf', 'en': '📷 {count} photos'},
+    'caption.source': {'tr': '🔗 Kaynak', 'en': '🔗 Source'},
     'job.queued': {'tr': '⏳ {title}\n\nSırada…', 'en': '⏳ {title}\n\nQueued…'},
     'job.downloading': {'tr': '⬇️ {title}\n\n%{percent}', 'en': '⬇️ {title}\n\n{percent}%'},
     'job.uploading': {'tr': '📤 {title}\n\nGönderiliyor…', 'en': '📤 {title}\n\nUploading…'},

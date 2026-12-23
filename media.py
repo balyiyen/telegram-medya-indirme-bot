@@ -31,6 +31,10 @@ class MediaError(Exception):
     pass
 
 
+# Bağlantı -> (başlık, açıklama); gönderim açıklamasında kullanılır.
+DETAILS = {}
+
+
 @dataclass(frozen=True)
 class Quality:
     label: str
@@ -185,7 +189,9 @@ async def inspect(url):
     options = qualities(info)
     if not options and gallery_supported(url):
         return await inspect_photos(url)
-    return info.get('title') or 'Medya', options
+    title = info.get('title') or 'Medya'
+    DETAILS[url] = (title, (info.get('description') or '').strip())
+    return title, options
 
 
 async def inspect_photos(url):

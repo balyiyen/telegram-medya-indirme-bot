@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import re
@@ -545,7 +546,7 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
                 path = await media.download(url, quality, directory, on_progress)
                 await show(prefix + texts.t(language, 'job.uploading', title=title))
                 await send(status.get_bot(), status.chat_id, path, title, quality, language,
-                           reply_to=getattr(source, 'message_id', None))
+                           reply_to=getattr(source, 'message_id', None), url=url)
                 storage.touch(job_id)
             finally:
                 storage.remove(job_id)
@@ -595,8 +596,33 @@ SEND_TIMEOUT = 600
 ALBUM_LIMIT = 10
 
 
-async def send(bot, chat_id, path, title, quality, language='tr', reply_to=None):
-    caption = title[:1000]
+def build_caption(title, url, language='tr'):
+    title = (title or '').strip()
+    description = ''
+    if url:
+        detail = media.DETAILS.get(url)
+        if detail and detail[0].strip() == title:
+            description = detail[1]
+    body = title
+    if description and description != title:
+        body = f'{title}\n\n{description}' if title else description
+    body = body[:800].strip()
+    parts = []
+    if body:
+        parts.append(f'<blockquote>{html.escape(body)}</blockquote>')
+    label = html.escape(texts.t(language, 'caption.source'))
+    href = html.escape(url or '', quote=True)
+    source = f'<a href="{href}">{label}</a>' if url else label
+    parts.append(source)
+    return '\n\n'.join(parts)
+
+
+async def send(bot, chat_id, path, title, quality, language='tr', reply_to=None, url=None):
+    display_title = title
+    if quality.kind in ('photos', 'slideshow') and (title or '').startswith('📷'):
+        display_title = ''
+    caption = build_caption(display_title, url, language)
+    caption = None if not caption else caption
     reply = {}
     if reply_to:
         reply = {'reply_to_message_id': reply_to, 'allow_sending_without_reply': True}
@@ -610,26 +636,26 @@ async def send(bot, chat_id, path, title, quality, language='tr', reply_to=None)
     async def deliver():
         if quality.kind == 'photos':
             return await bot.send_photo(
-                chat_id, path, caption=caption, **reply,
+                chat_id, path, caption=caption, parse_mode='HTML', **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         if quality.mp3:
             return await bot.send_audio(
-                chat_id, path, title=title[:64], caption=caption, **reply,
+                chat_id, path, title=title[:64], caption=caption, parse_mode='HTML', **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         if path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'):
             return await bot.send_photo(
-                chat_id, path, caption=caption, **reply,
+                chat_id, path, caption=caption, parse_mode='HTML', **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         if path.suffix.lower() == '.mp4':
             return await bot.send_video(
-                chat_id, path, caption=caption, supports_streaming=True, **reply,
+                chat_id, path, caption=caption, parse_mode='HTML', supports_streaming=True, **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         return await bot.send_document(
-            chat_id, path, caption=caption, **reply,
+            chat_id, path, caption=caption, parse_mode='HTML', **reply,
             read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
         )
 
@@ -646,7 +672,7 @@ async def send_album(bot, chat_id, paths, caption, reply=None):
     if not photos:
         for path in paths[:ALBUM_LIMIT]:
             await bot.send_document(
-                chat_id, path, caption=caption, **reply,
+                chat_id, path, caption=caption, parse_mode='HTML', **reply,
                 read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
             )
         return
@@ -664,6 +690,7 @@ async def send_album(bot, chat_id, paths, caption, reply=None):
             media_items.append(item_class(
                 handle, filename=path.name,
                 caption=caption if index == 0 else None,
+                parse_mode='HTML' if index == 0 else None,
             ))
         try:
             await bot.send_media_group(
