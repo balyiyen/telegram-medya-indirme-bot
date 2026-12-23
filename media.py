@@ -31,6 +31,13 @@ class MediaError(Exception):
     pass
 
 
+def _number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 # Bağlantı -> (başlık, açıklama); gönderim açıklamasında kullanılır.
 DETAILS = {}
 
@@ -141,10 +148,15 @@ async def run_ytdlp(url, *args, on_progress=None):
             line = raw.decode('utf-8', errors='replace').strip()
             if line.startswith('PROGRESS:'):
                 if on_progress:
-                    _, stream, percent = line.split(':', 2)
-                    match = re.search(r'(\d+(?:\.\d+)?)%', percent)
-                    if match:
-                        await on_progress(stream, float(match[1]))
+                    parts = line.split(':', 6)
+                    if len(parts) == 7:
+                        _, stream, percent_text, done_text, total_text, estimate_text, speed_text = parts
+                        match = re.search(r'(\d+(?:\.\d+)?)%', percent_text)
+                        percent = float(match[1]) if match else 0.0
+                        done = _number(done_text)
+                        total = _number(total_text) or _number(estimate_text)
+                        speed = _number(speed_text)
+                        await on_progress(stream, percent, done, total, speed)
             elif line:
                 output.append(line)
         if await process.wait() != 0:
@@ -229,7 +241,10 @@ async def download(url, quality, directory, on_progress):
             url, '--format', quality.selector, '--max-filesize', str(UPLOAD_LIMIT),
             '--windows-filenames', '-o', str(directory / '%(title).80B.%(ext)s'),
             '--print', 'after_move:filepath', '--newline', '--progress', '--progress-delta', '1',
-            '--progress-template', 'download:PROGRESS:%(info.format_id)s:%(progress._percent_str)s',
+            '--progress-template',
+            'download:PROGRESS:%(info.format_id)s:%(progress._percent_str)s:'
+            '%(progress.downloaded_bytes)s:%(progress.total_bytes)s:'
+            '%(progress.total_bytes_estimate)s:%(progress.speed)s',
             *postprocess, on_progress=on_progress,
         )
     if not lines:

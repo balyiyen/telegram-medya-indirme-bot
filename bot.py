@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telegram import (
-    BotCommand, Chat, InlineKeyboardButton, InlineKeyboardMarkup,
+    BotCommand, Chat, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
     InputMediaPhoto, InputMediaVideo, MessageOriginChannel, MessageOriginChat,
     ReactionTypeEmoji, Update,
 )
@@ -516,11 +516,55 @@ async def on_button(update, context):
     running[job_id] = (task, cancel)
 
 
+def progress_bar(percent):
+    percent = max(0.0, min(100.0, percent or 0.0))
+    filled = int(round(percent / 10))
+    return '█' * filled + '░' * (10 - filled)
+
+
+def speed_label(bps):
+    if not bps or bps <= 0:
+        return '—'
+    if bps >= 1_000_000:
+        return f'{bps / 1_000_000:.1f} MB/s'
+    return f'{bps / 1_000:.0f} KB/s'
+
+
+def amount_label(done, total):
+    done = done or 0
+    done_mb = f'{done / 1_000_000:.1f} MB'
+    if total:
+        return f'{done_mb} / {total / 1_000_000:.1f} MB'
+    return done_mb
+
+
+class UploadState:
+    def __init__(self):
+        self.total = 0
+        self.read_bytes = 0
+        self.started = 0.0
+
+
+class UploadStream:
+    def __init__(self, handle, state):
+        self._handle = handle
+        self._state = state
+
+    def read(self, size=-1):
+        data = self._handle.read(size)
+        self._state.read_bytes += len(data)
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+
 async def process(status, source, url, title, quality, job_id, cancel, auto=False):
     language = lang(status.chat_id)
     markup = cancel_markup(job_id, language)
     last_edit = time.monotonic()
     percentages = {}
+    stats = {}
     prefix = texts.t(language, 'job.auto', label=quality.label) if auto else ''
 
     async def show(text, keyboard=None):
@@ -529,25 +573,65 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
         except TelegramError:
             pass
 
-    async def on_progress(stream, percent):
+    async def on_progress(stream, percent, downloaded=None, total=None, speed=None):
         nonlocal last_edit
         percentages[stream] = percent
+        stats[stream] = (downloaded, total, speed)
         if cancel.is_set() or time.monotonic() - last_edit < 2:
             return
         last_edit = time.monotonic()
-        total = min(100, sum(percentages.values()) / max(1, quality.streams))
-        await show(prefix + texts.t(language, 'job.downloading', title=title, percent=f'{total:.0f}'), markup)
+        total_percent = min(100, sum(percentages.values()) / max(1, quality.streams))
+        done = sum(value[0] or 0 for value in stats.values())
+        totals = [value[1] for value in stats.values() if value[1]]
+        total_bytes = sum(totals) if len(totals) == len(percentages) else None
+        total_speed = sum(value[2] or 0 for value in stats.values())
+        await show(prefix + texts.t(
+            language, 'progress.download', title=title,
+            bar=progress_bar(total_percent), percent=f'{total_percent:.0f}',
+            speed=speed_label(total_speed), size=amount_label(done, total_bytes),
+        ), markup)
 
     directory = storage.folder(job_id)
 
     async def work():
         async with slots:
             try:
-                await show(prefix + texts.t(language, 'job.downloading', title=title, percent='0'), markup)
+                await show(prefix + texts.t(
+                    language, 'progress.download', title=title,
+                    bar=progress_bar(0), percent='0', speed='—', size=amount_label(0, None),
+                ), markup)
                 path = await media.download(url, quality, directory, on_progress)
-                await show(prefix + texts.t(language, 'job.uploading', title=title))
-                await send(status.get_bot(), status.chat_id, path, title, quality, language,
-                           reply_to=getattr(source, 'message_id', None), url=url)
+                upload = UploadState()
+
+                async def upload_watch():
+                    while True:
+                        await asyncio.sleep(1.2)
+                        if upload.total:
+                            elapsed = max(0.1, time.monotonic() - upload.started)
+                            percent = min(100.0, upload.read_bytes * 100 / upload.total)
+                            speed = upload.read_bytes / elapsed
+                            await show(prefix + texts.t(
+                                language, 'progress.upload', title=title,
+                                bar=progress_bar(percent), percent=f'{percent:.0f}',
+                                speed=speed_label(speed),
+                                size=amount_label(upload.read_bytes, upload.total),
+                            ))
+
+                await show(prefix + texts.t(
+                    language, 'progress.upload', title=title,
+                    bar=progress_bar(0), percent='0', speed='—', size=amount_label(0, None),
+                ))
+                watcher = asyncio.create_task(upload_watch())
+                try:
+                    await send(status.get_bot(), status.chat_id, path, title, quality, language,
+                               reply_to=getattr(source, 'message_id', None), url=url,
+                               upload=upload)
+                finally:
+                    watcher.cancel()
+                    try:
+                        await watcher
+                    except (asyncio.CancelledError, Exception):
+                        pass
                 storage.touch(job_id)
             finally:
                 storage.remove(job_id)
@@ -618,56 +702,75 @@ def build_caption(title, url, language='tr'):
     return '\n\n'.join(parts)
 
 
-async def send(bot, chat_id, path, title, quality, language='tr', reply_to=None, url=None):
+async def send(bot, chat_id, path, title, quality, language='tr', reply_to=None, url=None,
+               upload=None):
     display_title = title
     if quality.kind in ('photos', 'slideshow') and (title or '').startswith('📷'):
         display_title = ''
     caption = build_caption(display_title, url, language)
-    caption = None if not caption else caption
     reply = {}
     if reply_to:
         reply = {'reply_to_message_id': reply_to, 'allow_sending_without_reply': True}
-    if isinstance(path, (list, tuple)):
-        if len(path) == 1:
-            path = path[0]
-        else:
-            await send_album(bot, chat_id, path, caption, reply)
-            return
+    handles = []
 
-    async def deliver():
-        if quality.kind == 'photos':
-            return await bot.send_photo(
-                chat_id, path, caption=caption, parse_mode='HTML', **reply,
-                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
-            )
-        if quality.mp3:
-            return await bot.send_audio(
-                chat_id, path, title=title[:64], caption=caption, parse_mode='HTML', **reply,
-                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
-            )
-        if path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'):
-            return await bot.send_photo(
-                chat_id, path, caption=caption, parse_mode='HTML', **reply,
-                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
-            )
-        if path.suffix.lower() == '.mp4':
-            return await bot.send_video(
-                chat_id, path, caption=caption, parse_mode='HTML', supports_streaming=True, **reply,
-                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
-            )
-        return await bot.send_document(
-            chat_id, path, caption=caption, parse_mode='HTML', **reply,
-            read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
-        )
+    def prepared(file_path):
+        if upload is None:
+            return file_path
+        handle = file_path.open('rb')
+        handles.append(handle)
+        upload.total += file_path.stat().st_size
+        if not upload.started:
+            upload.started = time.monotonic()
+        return InputFile(UploadStream(handle, upload), filename=file_path.name,
+                         read_file_handle=False)
 
     try:
-        await deliver()
-    except TimedOut:
-        log.warning('Telegram dosya gönderimi zaman aşımına uğradı.')
-        raise
+        if isinstance(path, (list, tuple)):
+            if len(path) == 1:
+                path = path[0]
+            else:
+                await send_album(bot, chat_id, path, caption, reply, upload)
+                return
+        payload = prepared(path)
+
+        async def deliver():
+            if quality.kind == 'photos':
+                return await bot.send_photo(
+                    chat_id, payload, caption=caption, parse_mode='HTML', **reply,
+                    read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+                )
+            if quality.mp3:
+                return await bot.send_audio(
+                    chat_id, payload, title=title[:64], caption=caption, parse_mode='HTML', **reply,
+                    read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+                )
+            if path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'):
+                return await bot.send_photo(
+                    chat_id, payload, caption=caption, parse_mode='HTML', **reply,
+                    read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+                )
+            if path.suffix.lower() == '.mp4':
+                return await bot.send_video(
+                    chat_id, payload, caption=caption, parse_mode='HTML',
+                    supports_streaming=True, **reply,
+                    read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+                )
+            return await bot.send_document(
+                chat_id, payload, caption=caption, parse_mode='HTML', **reply,
+                read_timeout=SEND_TIMEOUT, write_timeout=SEND_TIMEOUT,
+            )
+
+        try:
+            await deliver()
+        except TimedOut:
+            log.warning('Telegram dosya gönderimi zaman aşımına uğradı.')
+            raise
+    finally:
+        for handle in handles:
+            handle.close()
 
 
-async def send_album(bot, chat_id, paths, caption, reply=None):
+async def send_album(bot, chat_id, paths, caption, reply=None, upload=None):
     reply = reply or {}
     photos = [p for p in paths if p.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp')][:ALBUM_LIMIT]
     if not photos:
@@ -688,8 +791,16 @@ async def send_album(bot, chat_id, paths, caption, reply=None):
                 InputMediaVideo if path.suffix.lower() in ('.mp4', '.mov', '.webm')
                 else InputMediaPhoto
             )
+            if upload is not None:
+                upload.total += path.stat().st_size
+                if not upload.started:
+                    upload.started = time.monotonic()
+                content = InputFile(UploadStream(handle, upload), filename=path.name,
+                                    attach=True, read_file_handle=False)
+            else:
+                content = handle
             media_items.append(item_class(
-                handle, filename=path.name,
+                content, filename=path.name,
                 caption=caption if index == 0 else None,
                 parse_mode='HTML' if index == 0 else None,
             ))

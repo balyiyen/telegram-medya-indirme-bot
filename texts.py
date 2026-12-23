@@ -128,8 +128,16 @@ TEXTS = {
     'photos.many': {'tr': '📷 {count} fotoğraf', 'en': '📷 {count} photos'},
     'caption.source': {'tr': '🔗 Kaynak', 'en': '🔗 Source'},
     'job.queued': {'tr': '⏳ {title}\n\nSırada…', 'en': '⏳ {title}\n\nQueued…'},
-    'job.downloading': {'tr': '⬇️ {title}\n\n%{percent}', 'en': '⬇️ {title}\n\n{percent}%'},
+    'job.downloading': {'tr': '⬇️ {title}\n\n{percent}%', 'en': '⬇️ {title}\n\n{percent}%'},
     'job.uploading': {'tr': '📤 {title}\n\nGönderiliyor…', 'en': '📤 {title}\n\nUploading…'},
+    'progress.download': {
+        'tr': '⬇️ {title}\n\n{bar} {percent}%\n{speed} · {size}',
+        'en': '⬇️ {title}\n\n{bar} {percent}%\n{speed} · {size}',
+    },
+    'progress.upload': {
+        'tr': '📤 {title}\n\n{bar} {percent}%\n{speed} · {size}',
+        'en': '📤 {title}\n\n{bar} {percent}%\n{speed} · {size}',
+    },
     'job.done': {'tr': '✅ {title}', 'en': '✅ {title}'},
     'job.auto': {
         'tr': '🎯 En iyi kalite seçildi ({label})\n\n',
