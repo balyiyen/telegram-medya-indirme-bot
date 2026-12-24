@@ -694,7 +694,15 @@ def build_caption(title, url, language='tr'):
             description = detail[1]
     body = title
     if description and description != title:
-        body = f'{title}\n\n{description}' if title else description
+        # Başlık açıklamanın kısaltılmış hali olabilir; aynı metni iki kez yazma.
+        short_title = ' '.join(title.replace('…', '.').split()).rstrip('. ').strip()
+        long_description = ' '.join(description.split())
+        if short_title and short_title in long_description:
+            body = description
+        elif title and description in title:
+            body = title
+        else:
+            body = f'{title}\n\n{description}' if title else description
     body = body[:800].strip()
     parts = []
     if body:
