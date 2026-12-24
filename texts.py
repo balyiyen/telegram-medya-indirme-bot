@@ -89,7 +89,7 @@ TEXTS = {
         'en': 'Adding a group was cancelled.',
     },
     'settings.back': {'tr': '⬅️ Gruplar', 'en': '⬅️ Groups'},
-    'settings.support': {'tr': '💬 Destek', 'en': '💬 Support'},
+    'settings.support': {'tr': '👤 Bot sahibi', 'en': '👤 Bot owner'},
     'feedback.button': {
         'tr': '📝 Öneri & geri bildirim',
         'en': '📝 Suggestions & feedback',
