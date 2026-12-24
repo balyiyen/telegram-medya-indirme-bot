@@ -699,7 +699,7 @@ def build_caption(title, url, language='tr'):
     href = html.escape(url or '', quote=True)
     source = f'<a href="{href}">{label}</a>' if url else label
     parts.append(source)
-    return '\n\n'.join(parts)
+    return '\n'.join(parts)
 
 
 async def send(bot, chat_id, path, title, quality, language='tr', reply_to=None, url=None,
