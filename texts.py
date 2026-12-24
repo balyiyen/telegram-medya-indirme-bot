@@ -90,6 +90,22 @@ TEXTS = {
     },
     'settings.back': {'tr': '⬅️ Gruplar', 'en': '⬅️ Groups'},
     'settings.support': {'tr': '💬 Destek', 'en': '💬 Support'},
+    'feedback.button': {
+        'tr': '📝 Öneri & geri bildirim',
+        'en': '📝 Suggestions & feedback',
+    },
+    'feedback.prompt': {
+        'tr': '📝 Öneri veya geri bildirimini tek mesaj olarak yaz; sahibine ileteceğim.\nVazgeçmek için /start yazabilirsin.',
+        'en': '📝 Write your suggestion or feedback in one message; I will forward it to the owner.\nSend /start to cancel.',
+    },
+    'feedback.sent': {
+        'tr': '✅ Teşekkürler! Geri bildirimin sahibine iletildi.',
+        'en': '✅ Thanks! Your feedback was sent to the owner.',
+    },
+    'feedback.failed': {
+        'tr': '⚠️ Geri bildirim şu an iletilemedi. Lütfen biraz sonra tekrar dene.',
+        'en': '⚠️ Could not send your feedback right now. Please try again later.',
+    },
     'settings.language_hint': {
         'tr': 'Bağlantıyı gönderen kişi veya grup yöneticisi dili değiştirebilir.',
         'en': 'The link sender or a group admin can change the language.',

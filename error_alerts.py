@@ -52,7 +52,7 @@ def log_error(stage, error, url=None):
 
 async def send_to_owner(bot, text):
     if owner_id is None:
-        return
+        return False
     try:
         await bot.send_message(
             chat_id=owner_id, text=text, protect_content=True,
@@ -60,6 +60,8 @@ async def send_to_owner(bot, text):
         )
     except TelegramError as error:
         log.warning('Hata bildirimi DM ile gönderilemedi — %s', type(error).__name__)
+        return False
+    return True
 
 
 async def report(bot, stage, error, url=None, detail=None):

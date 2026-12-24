@@ -47,6 +47,7 @@ menus = {}
 timers = {}
 running = {}
 pending_add = {}
+pending_feedback = set()
 slots = asyncio.Semaphore(MAX_DOWNLOADS)
 
 
@@ -107,6 +108,7 @@ async def settings_text(chat_id, user_id, bot):
             f'⚙️ {group["title"][:40]}', callback_data=f'grp:{group["id"]}',
         )])
     buttons.append([InlineKeyboardButton(texts.t(language, 'settings.manual_button'), callback_data='add:start')])
+    buttons.append([InlineKeyboardButton(texts.t(language, 'feedback.button'), callback_data='fb:start')])
     buttons.append([InlineKeyboardButton(texts.t(language, 'settings.support'), url=SUPPORT_URL)])
     return '\n'.join(lines), InlineKeyboardMarkup(buttons)
 
@@ -114,6 +116,8 @@ async def settings_text(chat_id, user_id, bot):
 async def start(update, context):
     chat_id = update.effective_chat.id
     language = lang(chat_id)
+    if update.effective_user and update.effective_user.id == chat_id:
+        pending_feedback.discard(chat_id)
     if context.args == ['ayarlar']:
         if update.effective_chat.type != 'private':
             await update.message.reply_text(texts.t(language, 'settings.dm_only'))
@@ -130,10 +134,13 @@ async def start(update, context):
         return
     await update.message.reply_text(
         texts.t(language, 'start.private'),
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton(texts.t(language, 'settings.title'), callback_data=f'menu:{chat_id}'),
-            InlineKeyboardButton(texts.t(language, 'settings.support'), url=SUPPORT_URL),
-        ]]),
+        reply_markup=InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(texts.t(language, 'settings.title'), callback_data=f'menu:{chat_id}'),
+                InlineKeyboardButton(texts.t(language, 'settings.support'), url=SUPPORT_URL),
+            ],
+            [InlineKeyboardButton(texts.t(language, 'feedback.button'), callback_data='fb:start')],
+        ]),
         disable_web_page_preview=True,
     )
 
@@ -142,6 +149,18 @@ async def on_menu(update, context):
     query = update.callback_query
     data = query.data
     chat_type = update.effective_chat.type
+    if data == 'fb:start':
+        language = lang(update.effective_chat.id)
+        if chat_type != 'private':
+            await query.answer(texts.t(language, 'settings.dm_only'), show_alert=True)
+            return
+        await query.answer()
+        pending_feedback.add(query.from_user.id)
+        try:
+            await query.edit_message_text(texts.t(language, 'feedback.prompt'))
+        except TelegramError:
+            pass
+        return
     if data.startswith('menu:'):
         language = lang(update.effective_chat.id)
         if chat_type != 'private':
@@ -274,6 +293,20 @@ async def on_message(update, context):
             pending_add.pop(message.from_user.id, None)
             await add_group_from_text(update, context, message.text or message.caption or '')
             return
+    if chat_type == 'private' and message.from_user:
+        if message.from_user.id in pending_feedback:
+            text = (message.text or message.caption or '').strip()
+            if text:
+                pending_feedback.discard(message.from_user.id)
+                language = lang(message.chat_id)
+                user = message.from_user
+                who = f'{user.full_name} (@{user.username})' if user.username else f'{user.full_name} (ID {user.id})'
+                note = f'📝 Yeni öneri / geri bildirim\nKim: {who}\n\n{text[:3000]}'
+                sent = await error_alerts.send_to_owner(context.bot, note)
+                await message.reply_text(texts.t(
+                    language, 'feedback.sent' if sent else 'feedback.failed',
+                ))
+                return
     if not message.text and not message.caption:
         return
     text = message.text or message.caption or ''
@@ -869,7 +902,7 @@ def register_handlers(application):
     application.add_handler(CommandHandler('logbagla', error_alerts.pair, filters=filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler('logtest', error_alerts.test_alert, filters=filters.ChatType.PRIVATE))
     application.add_handler(CallbackQueryHandler(
-        on_menu, pattern=r'^(?:menu:-?\d+|grp:-?\d+|lang:(?:tr|en):-?\d+|add:(?:start|manual|cancel))$',
+        on_menu, pattern=r'^(?:menu:-?\d+|grp:-?\d+|lang:(?:tr|en):-?\d+|add:(?:start|manual|cancel)|fb:start)$',
     ))
     application.add_handler(CallbackQueryHandler(
         on_button, pattern=r'^(?:d:[a-f0-9]{8}:[0-9]|x:[a-f0-9]{8}:cancel)$',
