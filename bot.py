@@ -644,7 +644,11 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
             done, _ = await asyncio.wait((worker, cancellation), return_when=asyncio.FIRST_COMPLETED)
             if worker in done:
                 await worker
-                await show(texts.t(language, 'job.done', title=title))
+                # Başarıda yalnızca medya mesajı kalsın; durum/menü mesajını sil.
+                try:
+                    await status.delete()
+                except TelegramError:
+                    await show(texts.t(language, 'job.done', title=title))
             else:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
