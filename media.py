@@ -40,6 +40,120 @@ def _number(value):
 
 # Bağlantı -> (başlık, açıklama); gönderim açıklamasında kullanılır.
 DETAILS = {}
+# Instagram gönderi -> [(uzantı, medya_url)] (çerezsiz herkese açık GraphQL'den).
+INSTAGRAM_PHOTOS = {}
+INSTAGRAM_POST = re.compile(r'instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)', re.IGNORECASE)
+_IG_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+_BROWSER_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+               '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+
+
+def _instagram_pk(shortcode):
+    number = 0
+    for char in shortcode:
+        number = number * 64 + _IG_ALPHABET.index(char)
+    return number
+
+
+def _instagram_graphql(shortcode):
+    from curl_cffi import requests as browser_requests
+    session = browser_requests.Session(impersonate='chrome', timeout=25)
+    home = session.get('https://www.instagram.com/')
+    if home.status_code != 200:
+        return {}
+    lsd = None
+    match = re.search(r'\["LSD",\[\],\{"token":"([^"]+)"', home.text)
+    if match:
+        lsd = match.group(1)
+    match = re.search(r'<script\b[^>]*\bid="__eqmc"[^>]*>(\{.+?\})</script>', home.text)
+    if match:
+        try:
+            lsd = json.loads(match.group(1)).get('l') or lsd
+        except ValueError:
+            pass
+    csrf = session.cookies.get('csrftoken') or ''
+    response = session.post(
+        'https://www.instagram.com/api/graphql',
+        headers={
+            'X-IG-App-ID': '936619743392459',
+            'X-ASBD-ID': '359341',
+            'X-FB-LSD': lsd or '',
+            'X-CSRFToken': csrf,
+            'X-FB-Friendly-Name': 'PolarisLoggedOutDesktopWWWPostRootContentQuery',
+            'X-Requested-With': 'XMLHttpRequest',
+            'Origin': 'https://www.instagram.com',
+            'Referer': f'https://www.instagram.com/p/{shortcode}/',
+        },
+        data={
+            'lsd': lsd or '',
+            'fb_api_caller_class': 'RelayModern',
+            'fb_api_req_friendly_name': 'PolarisLoggedOutDesktopWWWPostRootContentQuery',
+            'server_timestamps': 'true',
+            'variables': json.dumps({'media_id': str(_instagram_pk(shortcode))}, separators=(',', ':')),
+            'doc_id': '27130156389949648',
+        },
+    )
+    if response.status_code != 200:
+        return {}
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    media = (payload.get('data') or {}).get('xig_polaris_media') or {}
+    return media.get('if_not_gated_logged_out') or {}
+
+
+def _instagram_items(info):
+    nodes = info.get('carousel_media') or [info]
+    items = []
+    for node in nodes:
+        videos = node.get('video_versions') or []
+        if videos:
+            items.append(('mp4', videos[0].get('url')))
+            continue
+        candidates = (node.get('image_versions2') or {}).get('candidates') or []
+        if candidates:
+            items.append(('jpg', candidates[0].get('url')))
+    return [(ext, url) for ext, url in items if url][:GALLERY_LIMIT]
+
+
+async def _instagram_photos_for(url, match):
+    try:
+        info = await asyncio.to_thread(_instagram_graphql, match.group(1))
+    except Exception:
+        return None
+    if not info or info.get('media_type') == 2:
+        return None
+    items = _instagram_items(info)
+    if not items or not any(ext == 'jpg' for ext, _ in items):
+        return None
+    if len(INSTAGRAM_PHOTOS) > 200:
+        INSTAGRAM_PHOTOS.clear()
+    INSTAGRAM_PHOTOS[url] = items
+    if len(items) > 1:
+        label = f'📷 {len(items)} fotoğraf'
+    else:
+        label = '📷 Fotoğraf'
+    return label, [Quality(label, '', None, True, kind='photos', count=len(items))]
+
+
+async def download_instagram_photos(url, directory):
+    import httpx
+    items = INSTAGRAM_PHOTOS.get(url) or []
+    if not items:
+        raise MediaError('Fotoğraflar indirilemedi.')
+    paths = []
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True,
+                                 headers={'User-Agent': _BROWSER_UA}) as client:
+        for index, (extension, link) in enumerate(items[:GALLERY_LIMIT], 1):
+            response = await client.get(link)
+            response.raise_for_status()
+            if len(response.content) > UPLOAD_LIMIT:
+                raise MediaError('Fotoğraf Telegram boyut sınırını aştı.')
+            path = directory / f'foto_{index:03d}.{extension}'
+            path.write_bytes(response.content)
+            paths.append(path)
+    return paths
 
 
 @dataclass(frozen=True)
@@ -181,6 +295,11 @@ async def run_ytdlp(url, *args, on_progress=None):
 
 async def inspect(url):
     photos_first = bool(TIKTOK_PHOTO.search(url))
+    instagram = INSTAGRAM_POST.search(url)
+    if instagram:
+        direct = await _instagram_photos_for(url, instagram)
+        if direct:
+            return direct
     try:
         async with asyncio.timeout(60):
             lines = await run_ytdlp(url, '--dump-json')
@@ -231,6 +350,8 @@ async def inspect_photos(url):
 
 
 async def download(url, quality, directory, on_progress):
+    if quality.kind == 'photos' and url in INSTAGRAM_PHOTOS:
+        return await download_instagram_photos(url, directory)
     if quality.kind == 'photos':
         return await download_photos(url, directory, quality.count or GALLERY_LIMIT)
     if quality.kind == 'slideshow':
