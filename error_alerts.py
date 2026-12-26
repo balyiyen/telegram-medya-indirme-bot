@@ -1,3 +1,4 @@
+import html
 import logging
 import secrets
 import time
@@ -50,12 +51,24 @@ def log_error(stage, error, url=None):
     return kind
 
 
-async def send_to_owner(bot, text):
+def chat_link(chat, message_id=None):
+    username = getattr(chat, 'username', None)
+    if username:
+        return f'https://t.me/{username}' + (f'/{message_id}' if message_id else '')
+    chat_id = str(getattr(chat, 'id', ''))
+    if chat_id.startswith('-100'):
+        base = f'https://t.me/c/{chat_id[4:]}'
+        return f'{base}/{message_id}' if message_id else base
+    return None
+
+
+async def send_to_owner(bot, text, parse_mode=None):
     if owner_id is None:
         return False
     try:
         await bot.send_message(
             chat_id=owner_id, text=text, protect_content=True,
+            parse_mode=parse_mode,
             connect_timeout=5, read_timeout=5, write_timeout=5, pool_timeout=5,
         )
     except TelegramError as error:
@@ -64,23 +77,38 @@ async def send_to_owner(bot, text):
     return True
 
 
-async def report(bot, stage, error, url=None, detail=None):
+async def report(bot, stage, error, url=None, detail=None, chat=None, message_id=None):
     global next_alert
     kind = log_error(stage, error, url)
     now = time.monotonic()
     if owner_id is not None and now >= next_alert:
         next_alert = now + 60
-        lines = [f'⚠️ Yeb downloader — {stage}', f'Hata: {kind}']
+        lines = [f'⚠️ Yeb downloader — {html.escape(stage)}', f'Hata: {html.escape(kind)}']
         if detail:
-            lines.append(f'Neden: {detail}')
+            lines.append(f'Neden: {html.escape(str(detail))}')
         if url:
-            lines.append(f'Bağlantı: {url}')
+            lines.append(f'Bağlantı: {html.escape(url)}')
+        if chat is not None:
+            if getattr(chat, 'type', None) == 'private':
+                lines.append('Grup: DM')
+            else:
+                title = getattr(chat, 'title', None) or str(getattr(chat, 'id', ''))
+                link = chat_link(chat, message_id)
+                if link:
+                    lines.append(
+                        f'Grup: <a href="{html.escape(link, quote=True)}">{html.escape(title)}</a>'
+                    )
+                else:
+                    lines.append(f'Grup: {html.escape(title)}')
         lines.append('Ayrıntı: logs/bot.log')
-        await send_to_owner(bot, '\n'.join(lines))
+        await send_to_owner(bot, '\n'.join(lines), parse_mode='HTML')
 
 
 async def on_error(update, context):
-    await report(context.bot, 'Telegram güncellemesi işlenirken hata oluştu', context.error)
+    chat = getattr(update, 'effective_chat', None) if update is not None else None
+    message = getattr(update, 'effective_message', None) if update is not None else None
+    await report(context.bot, 'Telegram güncellemesi işlenirken hata oluştu', context.error,
+                 chat=chat, message_id=getattr(message, 'message_id', None))
 
 
 async def pair(update, context):

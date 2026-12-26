@@ -340,17 +340,20 @@ async def offer(context, message, url):
     except media.MediaError as error:
         log.warning('Medya analizi başarısız — %s', error)
         await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error,
-                                  url=url, detail=str(error))
+                                  url=url, detail=str(error), chat=message.chat,
+                                  message_id=message.message_id)
         await react(message, None)
         await status.edit_text(f'⚠️ {error}')
         return
     except TimeoutError as error:
-        await error_alerts.report(message.get_bot(), 'Bağlantı analizi zaman aşımına uğradı', error, url=url)
+        await error_alerts.report(message.get_bot(), 'Bağlantı analizi zaman aşımına uğradı', error,
+                                  url=url, chat=message.chat, message_id=message.message_id)
         await react(message, None)
         await status.edit_text(texts.t(language, 'error.inspect_timeout'))
         return
     except Exception as error:
-        await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error, url=url)
+        await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error, url=url,
+                                  chat=message.chat, message_id=message.message_id)
         await react(message, None)
         await status.edit_text(texts.t(language, 'error.inspect'))
         return
@@ -385,7 +388,8 @@ async def offer(context, message, url):
         )
     except TelegramError as error:
         clear_menu(job_id)
-        await error_alerts.report(message.get_bot(), 'Kalite menüsü gönderilemedi', error, url=url)
+        await error_alerts.report(message.get_bot(), 'Kalite menüsü gönderilemedi', error, url=url,
+                                  chat=message.chat, message_id=message.message_id)
         return
     menus[job_id] = status
     timers[job_id] = context.application.create_task(menu_timeout(context, job_id))
@@ -594,6 +598,8 @@ class UploadStream:
 
 async def process(status, source, url, title, quality, job_id, cancel, auto=False):
     language = lang(status.chat_id)
+    origin_chat = getattr(source, 'chat', None) or status.chat
+    origin_message_id = getattr(source, 'message_id', None)
     markup = cancel_markup(job_id, language)
     last_edit = time.monotonic()
     percentages = {}
@@ -694,17 +700,21 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
     except media.MediaError as error:
         log.warning('Medya indirme başarısız — %s', error)
         await error_alerts.report(status.get_bot(), 'Medya indirilemedi', error,
-                                  url=url, detail=str(error))
+                                  url=url, detail=str(error), chat=origin_chat,
+                                  message_id=origin_message_id)
         await show(f'⚠️ {error}')
     except TimeoutError as error:
-        await error_alerts.report(status.get_bot(), 'İndirme zaman aşımına uğradı', error, url=url)
+        await error_alerts.report(status.get_bot(), 'İndirme zaman aşımına uğradı', error, url=url,
+                                  chat=origin_chat, message_id=origin_message_id)
         await show(texts.t(language, 'error.download_timeout'))
     except TelegramError as error:
         await error_alerts.report(status.get_bot(), 'Telegram dosya gönderimi başarısız', error,
-                                  url=url, detail=str(error))
+                                  url=url, detail=str(error), chat=origin_chat,
+                                  message_id=origin_message_id)
         await show(texts.t(language, 'error.send'))
     except Exception as error:
-        await error_alerts.report(status.get_bot(), 'İndirme sırasında hata oluştu', error, url=url)
+        await error_alerts.report(status.get_bot(), 'İndirme sırasında hata oluştu', error, url=url,
+                                  chat=origin_chat, message_id=origin_message_id)
         await show(texts.t(language, 'error.download'))
     finally:
         running.pop(job_id, None)
