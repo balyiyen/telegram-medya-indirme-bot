@@ -749,7 +749,7 @@ def build_caption(title, url, language='tr'):
     body = body[:800].strip()
     parts = []
     if body:
-        parts.append(f'<blockquote>{html.escape(body)}</blockquote>')
+        parts.append(f'<blockquote expandable>{html.escape(body)}</blockquote>')
     label = html.escape(texts.t(language, 'caption.source'))
     href = html.escape(url or '', quote=True)
     source = f'<a href="{href}">{label}</a>' if url else label
