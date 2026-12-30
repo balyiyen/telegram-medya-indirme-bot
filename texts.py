@@ -115,6 +115,14 @@ TEXTS = {
         'tr': 'Kalite seç · {seconds} sn içinde seçilmezse en iyi kaliteyle indirilir:',
         'en': 'Pick a quality · best quality starts automatically in {seconds}s:',
     },
+    'menu.prefetching': {
+        'tr': '⬇️ En iyi kalite önceden indiriliyor: {bar} {percent}% · {speed} · {size}',
+        'en': '⬇️ Pre-downloading best quality: {bar} {percent}% · {speed} · {size}',
+    },
+    'menu.prefetch_ready': {
+        'tr': '✅ En iyi kalite hazır — seçim yapılmazsa hemen gönderilir.',
+        'en': '✅ Best quality is ready — it will be sent right away if you don’t choose.',
+    },
     'menu.none': {
         'tr': '⚠️ Telegram’a gönderilebilecek uygun kalite bulunamadı ({limit} sınırı).',
         'en': '⚠️ No quality fits the Telegram limit of {limit}.',

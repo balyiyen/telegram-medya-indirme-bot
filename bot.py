@@ -45,6 +45,7 @@ jobs = {}
 owners = {}
 menus = {}
 timers = {}
+prefetches = {}
 running = {}
 pending_add = {}
 pending_feedback = set()
@@ -331,6 +332,13 @@ async def on_message(update, context):
     context.application.create_task(offer(context, message, urls[0]), update=update)
 
 
+def best_index(options):
+    return next(
+        (index for index, option in enumerate(options) if option.kind == 'video' and not option.mp3),
+        0,
+    )
+
+
 async def offer(context, message, url):
     language = lang(message.chat_id)
     status = await message.reply_text(texts.t(language, 'menu.inspecting'), do_quote=True)
@@ -365,13 +373,14 @@ async def offer(context, message, url):
     title = title[:500]
     # Müzikli fotoğraf gönderilerinde video seçeneğini (⭐) varsayılan yap; diğerlerinde sıra korunur.
     options = sorted(options, key=lambda option: 0 if option.kind == 'slideshow' else 1)
+    default_index = best_index(options)
     jobs[job_id] = (message, url, title, options)
     owners[job_id] = message.from_user.id if message.from_user else None
     while len(jobs) > 200:
         clear_menu(next(iter(jobs)))
     buttons = [
         [InlineKeyboardButton(
-            f'{"⭐ " if index == 0 else ""}'
+            f'{"⭐ " if index == default_index else ""}'
             + (texts.t(language, 'photos.many', count=option.count) if option.kind == 'photos'
                else option.label if option.kind == 'slideshow'
                else f'{option.label} · {texts.size_text(option.size, option.estimated, language)}'),
@@ -380,12 +389,10 @@ async def offer(context, message, url):
         for index, option in enumerate(options)
     ]
     buttons.extend(cancel_markup(job_id, language).inline_keyboard)
+    menu_text = f'🎬 {title}\n\n' + texts.t(language, 'menu.choose', seconds=AUTO_SELECT_SECONDS)
+    markup = InlineKeyboardMarkup(buttons)
     try:
-        await status.edit_text(
-            f'🎬 {title}\n\n' + texts.t(language, 'menu.choose', seconds=AUTO_SELECT_SECONDS),
-            reply_markup=InlineKeyboardMarkup(buttons),
-            disable_web_page_preview=True,
-        )
+        await status.edit_text(menu_text, reply_markup=markup, disable_web_page_preview=True)
     except TelegramError as error:
         clear_menu(job_id)
         await error_alerts.report(message.get_bot(), 'Kalite menüsü gönderilemedi', error, url=url,
@@ -393,6 +400,7 @@ async def offer(context, message, url):
         return
     menus[job_id] = status
     timers[job_id] = context.application.create_task(menu_timeout(context, job_id))
+    start_prefetch(job_id, status, url, options, language, menu_text, markup)
 
 
 def clear_menu(job_id, drop_owner=True):
@@ -403,6 +411,7 @@ def clear_menu(job_id, drop_owner=True):
     timer = timers.pop(job_id, None)
     if timer and not timer.done():
         timer.cancel()
+    discard_prefetch(job_id)
 
 
 async def menu_timeout(context, job_id):
@@ -412,15 +421,14 @@ async def menu_timeout(context, job_id):
     status = menus.get(job_id)
     if not job or status is None or job_id in running:
         return
+    prefetch = prefetches.pop(job_id, None)
     clear_menu(job_id, drop_owner=False)
     source, url, title, options = job
-    best = next(
-        (option for option in options if option.kind == 'video' and not option.mp3), options[0]
-    )
+    best = options[best_index(options)]
     log.info('Kalite seçilmedi — en iyi kalite otomatik seçildi (%s) / %s', best.label, job_id)
     cancel = asyncio.Event()
     task = context.application.create_task(
-        process(status, source, url, title, best, job_id, cancel, auto=True),
+        process(status, source, url, title, best, job_id, cancel, auto=True, prefetch=prefetch),
     )
     running[job_id] = (task, cancel)
 
@@ -533,7 +541,13 @@ async def on_button(update, context):
     if query.message is None:
         await query.answer(texts.t(language, 'menu.unreachable'), show_alert=True)
         return
+    index = int(value) if action == 'd' else None
+    if index is not None and index >= len(options):
+        await query.answer(texts.t(language, 'menu.expired'))
+        return
     await query.answer()
+    if jobs.pop(job_id, None) is None:
+        return
     if action == 'x':
         clear_menu(job_id)
         await react(source, None)
@@ -542,13 +556,18 @@ async def on_button(update, context):
         except TelegramError:
             pass
         return
-    index = int(value)
-    if index >= len(options):
-        return
+    prefetch = prefetches.get(job_id)
+    if prefetch is not None and prefetch.index != index:
+        await stop_prefetch(job_id)
+        prefetch = None
+    elif prefetch is not None:
+        prefetches.pop(job_id, None)
     clear_menu(job_id, drop_owner=False)
     cancel = asyncio.Event()
     task = context.application.create_task(
-        process(query.message, source, url, title, options[index], job_id, cancel), update=update,
+        process(query.message, source, url, title, options[index], job_id, cancel,
+                prefetch=prefetch),
+        update=update,
     )
     running[job_id] = (task, cancel)
 
@@ -575,6 +594,156 @@ def amount_label(done, total):
     return done_mb
 
 
+def progress_fields(percentages, stats, streams):
+    total_percent = min(100, sum(percentages.values()) / max(1, streams))
+    done = sum(value[0] or 0 for value in stats.values())
+    totals = [value[1] for value in stats.values() if value[1]]
+    total_bytes = sum(totals) if len(totals) == len(percentages) else None
+    total_speed = sum(value[2] or 0 for value in stats.values())
+    return (
+        progress_bar(total_percent), f'{total_percent:.0f}',
+        speed_label(total_speed), amount_label(done, total_bytes),
+    )
+
+
+class Prefetch:
+    """Menü açıkken en iyi kaliteyi arka planda indirir; seçim buna göre yapılır."""
+
+    def __init__(self, job_id, index, url, quality, status, language, menu_text, markup):
+        self.job_id = job_id
+        self.index = index
+        self.url = url
+        self.quality = quality
+        self.status = status
+        self.language = language
+        self.menu_text = menu_text
+        self.markup = markup
+        self.task = None
+        self.handler = None
+        self.percentages = {}
+        self.stats = {}
+        self.last_edit = 0.0
+        self.ready = False
+
+    def active(self):
+        return self.handler is None and prefetches.get(self.job_id) is self
+
+    async def show_menu_progress(self):
+        if not self.active():
+            return
+        bar, percent, speed, size = progress_fields(
+            self.percentages, self.stats, self.quality.streams,
+        )
+        text = self.menu_text + '\n\n' + texts.t(
+            self.language, 'menu.prefetching',
+            bar=bar, percent=percent, speed=speed, size=size,
+        )
+        try:
+            await self.status.edit_text(
+                text, reply_markup=self.markup, disable_web_page_preview=True,
+            )
+        except TelegramError:
+            pass
+
+    async def show_ready(self):
+        if not self.active():
+            return
+        text = self.menu_text + '\n\n' + texts.t(self.language, 'menu.prefetch_ready')
+        try:
+            await self.status.edit_text(
+                text, reply_markup=self.markup, disable_web_page_preview=True,
+            )
+        except TelegramError:
+            pass
+
+    async def on_progress(self, stream, percent, downloaded=None, total=None, speed=None):
+        self.percentages[stream] = percent
+        self.stats[stream] = (downloaded, total, speed)
+        if self.handler is not None:
+            await self.handler(stream, percent, downloaded, total, speed)
+            return
+        if prefetches.get(self.job_id) is not self:
+            return
+        now = time.monotonic()
+        if now - self.last_edit < 2:
+            return
+        self.last_edit = now
+        await self.show_menu_progress()
+
+
+async def prefetch_worker(prefetch):
+    directory = storage.folder(prefetch.job_id)
+    log.info('Ön indirme başladı (%s) / %s', prefetch.quality.label, prefetch.job_id)
+    try:
+        async with slots:
+            await prefetch.show_menu_progress()
+            path = await media.download(
+                prefetch.url, prefetch.quality, directory, prefetch.on_progress,
+            )
+    except asyncio.CancelledError:
+        storage.remove(prefetch.job_id)
+        raise
+    except Exception as error:
+        log.warning('Ön indirme başarısız — %s / %s', error, prefetch.job_id)
+        storage.remove(prefetch.job_id)
+        return error
+    prefetch.ready = True
+    log.info('Ön indirme hazır (%s) / %s', prefetch.quality.label, prefetch.job_id)
+    await prefetch.show_ready()
+    return path
+
+
+def start_prefetch(job_id, status, url, options, language, menu_text, markup):
+    index = best_index(options)
+    prefetch = Prefetch(
+        job_id, index, url, options[index], status, language, menu_text, markup,
+    )
+    prefetches[job_id] = prefetch
+    prefetch.task = asyncio.create_task(prefetch_worker(prefetch))
+
+
+def consume_prefetch(task):
+    if task is None or not task.done():
+        return
+    try:
+        task.result()
+    except BaseException:
+        pass
+
+
+def discard_prefetch(job_id):
+    prefetch = prefetches.pop(job_id, None)
+    if prefetch is None:
+        return
+    task = prefetch.task
+    if task is None:
+        storage.remove(job_id)
+        return
+    if task.done():
+        consume_prefetch(task)
+        storage.remove(job_id)
+        return
+
+    def cleanup(done):
+        consume_prefetch(done)
+        storage.remove(job_id)
+
+    task.add_done_callback(cleanup)
+    task.cancel()
+
+
+async def stop_prefetch(job_id):
+    prefetch = prefetches.pop(job_id, None)
+    if prefetch is None:
+        return
+    task = prefetch.task
+    if task is not None:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    storage.remove(job_id)
+
+
 class UploadState:
     def __init__(self):
         self.total = 0
@@ -596,14 +765,14 @@ class UploadStream:
         return getattr(self._handle, name)
 
 
-async def process(status, source, url, title, quality, job_id, cancel, auto=False):
+async def process(status, source, url, title, quality, job_id, cancel, auto=False, prefetch=None):
     language = lang(status.chat_id)
     origin_chat = getattr(source, 'chat', None) or status.chat
     origin_message_id = getattr(source, 'message_id', None)
     markup = cancel_markup(job_id, language)
     last_edit = time.monotonic()
-    percentages = {}
-    stats = {}
+    percentages = prefetch.percentages if prefetch is not None else {}
+    stats = prefetch.stats if prefetch is not None else {}
     prefix = texts.t(language, 'job.auto', label=quality.label) if auto else ''
 
     async def show(text, keyboard=None):
@@ -619,64 +788,82 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
         if cancel.is_set() or time.monotonic() - last_edit < 2:
             return
         last_edit = time.monotonic()
-        total_percent = min(100, sum(percentages.values()) / max(1, quality.streams))
-        done = sum(value[0] or 0 for value in stats.values())
-        totals = [value[1] for value in stats.values() if value[1]]
-        total_bytes = sum(totals) if len(totals) == len(percentages) else None
-        total_speed = sum(value[2] or 0 for value in stats.values())
+        bar, percent_text, speed_text, size_text = progress_fields(
+            percentages, stats, quality.streams,
+        )
         await show(prefix + texts.t(
             language, 'progress.download', title=title,
-            bar=progress_bar(total_percent), percent=f'{total_percent:.0f}',
-            speed=speed_label(total_speed), size=amount_label(done, total_bytes),
+            bar=bar, percent=percent_text, speed=speed_text, size=size_text,
         ), markup)
 
+    if prefetch is not None:
+        prefetch.handler = on_progress
     directory = storage.folder(job_id)
 
-    async def work():
+    async def download_fresh():
         async with slots:
+            await show(prefix + texts.t(
+                language, 'progress.download', title=title,
+                bar=progress_bar(0), percent='0', speed='—', size=amount_label(0, None),
+            ), markup)
+            return await media.download(url, quality, directory, on_progress)
+
+    async def work():
+        try:
+            if prefetch is not None:
+                result = await prefetch.task
+                if isinstance(result, Exception):
+                    raise result
+                path = result
+            else:
+                path = await download_fresh()
+            upload = UploadState()
+
+            async def upload_watch():
+                while True:
+                    await asyncio.sleep(1.2)
+                    if upload.total:
+                        elapsed = max(0.1, time.monotonic() - upload.started)
+                        percent = min(100.0, upload.read_bytes * 100 / upload.total)
+                        speed = upload.read_bytes / elapsed
+                        await show(prefix + texts.t(
+                            language, 'progress.upload', title=title,
+                            bar=progress_bar(percent), percent=f'{percent:.0f}',
+                            speed=speed_label(speed),
+                            size=amount_label(upload.read_bytes, upload.total),
+                        ))
+
+            await show(prefix + texts.t(
+                language, 'progress.upload', title=title,
+                bar=progress_bar(0), percent='0', speed='—', size=amount_label(0, None),
+            ))
+            watcher = asyncio.create_task(upload_watch())
             try:
-                await show(prefix + texts.t(
-                    language, 'progress.download', title=title,
-                    bar=progress_bar(0), percent='0', speed='—', size=amount_label(0, None),
-                ), markup)
-                path = await media.download(url, quality, directory, on_progress)
-                upload = UploadState()
-
-                async def upload_watch():
-                    while True:
-                        await asyncio.sleep(1.2)
-                        if upload.total:
-                            elapsed = max(0.1, time.monotonic() - upload.started)
-                            percent = min(100.0, upload.read_bytes * 100 / upload.total)
-                            speed = upload.read_bytes / elapsed
-                            await show(prefix + texts.t(
-                                language, 'progress.upload', title=title,
-                                bar=progress_bar(percent), percent=f'{percent:.0f}',
-                                speed=speed_label(speed),
-                                size=amount_label(upload.read_bytes, upload.total),
-                            ))
-
-                await show(prefix + texts.t(
-                    language, 'progress.upload', title=title,
-                    bar=progress_bar(0), percent='0', speed='—', size=amount_label(0, None),
-                ))
-                watcher = asyncio.create_task(upload_watch())
-                try:
-                    await send(status.get_bot(), status.chat_id, path, title, quality, language,
-                               reply_to=getattr(source, 'message_id', None), url=url,
-                               upload=upload)
-                finally:
-                    watcher.cancel()
-                    try:
-                        await watcher
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                storage.touch(job_id)
+                await send(status.get_bot(), status.chat_id, path, title, quality, language,
+                           reply_to=getattr(source, 'message_id', None), url=url,
+                           upload=upload)
             finally:
-                storage.remove(job_id)
+                watcher.cancel()
+                try:
+                    await watcher
+                except (asyncio.CancelledError, Exception):
+                    pass
+            storage.touch(job_id)
+        finally:
+            storage.remove(job_id)
 
     try:
-        await show(prefix + texts.t(language, 'job.queued', title=title), markup)
+        if prefetch is not None:
+            if not prefetch.ready:
+                bar, percent_text, speed_text, size_text = progress_fields(
+                    percentages, stats, quality.streams,
+                )
+                await show(prefix + texts.t(
+                    language, 'progress.download', title=title,
+                    bar=bar, percent=percent_text, speed=speed_text, size=size_text,
+                ), markup)
+        else:
+            await show(prefix + texts.t(language, 'job.queued', title=title), markup)
         worker = asyncio.create_task(work())
         cancellation = asyncio.create_task(cancel.wait())
         try:
