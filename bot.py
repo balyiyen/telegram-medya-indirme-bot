@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 import logging
 import os
 import re
@@ -46,10 +47,13 @@ owners = {}
 menus = {}
 timers = {}
 prefetches = {}
+prefetch_tasks = set()
+folder_locks = {}
 running = {}
 pending_add = {}
 pending_feedback = set()
 slots = asyncio.Semaphore(MAX_DOWNLOADS)
+PREFETCH_INDEX = storage.CACHE / 'prefetch.json'
 
 
 def lang(chat_id):
@@ -58,6 +62,30 @@ def lang(chat_id):
 
 def limit_text():
     return f'{media.UPLOAD_LIMIT / 1_000_000:.0f} MB'
+
+
+def hold_folder(folder_id):
+    folder_locks[folder_id] = folder_locks.get(folder_id, 0) + 1
+
+
+def release_folder(folder_id):
+    count = folder_locks.get(folder_id, 0) - 1
+    if count > 0:
+        folder_locks[folder_id] = count
+    else:
+        folder_locks.pop(folder_id, None)
+
+
+def active_skip(*extra):
+    skip = set(extra) | set(running) | set(folder_locks)
+    skip.update(prefetch.storage_id for prefetch in prefetches.values())
+    return skip
+
+
+async def enforce_storage(*extra):
+    removed = await asyncio.to_thread(storage.enforce, skip=active_skip(*extra))
+    for item in removed:
+        log.info('Depolama sınırı — eski iş silindi / %s', item)
 
 
 def support_markup(language='tr', bot_username=None):
@@ -400,7 +428,7 @@ async def offer(context, message, url):
         return
     menus[job_id] = status
     timers[job_id] = context.application.create_task(menu_timeout(context, job_id))
-    start_prefetch(job_id, status, url, options, language, menu_text, markup)
+    await start_prefetch(job_id, status, url, options, language, menu_text, markup)
 
 
 def clear_menu(job_id, drop_owner=True):
@@ -556,12 +584,11 @@ async def on_button(update, context):
         except TelegramError:
             pass
         return
-    prefetch = prefetches.get(job_id)
+    prefetch = prefetches.pop(job_id, None)
     if prefetch is not None and prefetch.index != index:
-        await stop_prefetch(job_id)
+        # Farklı kalite seçildi: ön indirme arka planda sessizce sürer ve önbellekte kalır.
+        prefetch.handler = None
         prefetch = None
-    elif prefetch is not None:
-        prefetches.pop(job_id, None)
     clear_menu(job_id, drop_owner=False)
     cancel = asyncio.Event()
     task = context.application.create_task(
@@ -609,7 +636,8 @@ def progress_fields(percentages, stats, streams):
 class Prefetch:
     """Menü açıkken en iyi kaliteyi arka planda indirir; seçim buna göre yapılır."""
 
-    def __init__(self, job_id, index, url, quality, status, language, menu_text, markup):
+    def __init__(self, job_id, index, url, quality, status, language, menu_text, markup,
+                 storage_id=None):
         self.job_id = job_id
         self.index = index
         self.url = url
@@ -618,6 +646,7 @@ class Prefetch:
         self.language = language
         self.menu_text = menu_text
         self.markup = markup
+        self.storage_id = storage_id or job_id
         self.task = None
         self.handler = None
         self.percentages = {}
@@ -671,77 +700,136 @@ class Prefetch:
         await self.show_menu_progress()
 
 
-async def prefetch_worker(prefetch):
-    directory = storage.folder(prefetch.job_id)
-    log.info('Ön indirme başladı (%s) / %s', prefetch.quality.label, prefetch.job_id)
+def quality_key(quality):
+    return [
+        quality.kind or 'video', quality.selector or '',
+        bool(quality.mp3), int(quality.count or 0),
+    ]
+
+
+def load_prefetch_index():
     try:
-        async with slots:
-            await prefetch.show_menu_progress()
-            path = await media.download(
-                prefetch.url, prefetch.quality, directory, prefetch.on_progress,
-            )
-    except asyncio.CancelledError:
-        storage.remove(prefetch.job_id)
-        raise
-    except Exception as error:
-        log.warning('Ön indirme başarısız — %s / %s', error, prefetch.job_id)
-        storage.remove(prefetch.job_id)
-        return error
-    prefetch.ready = True
-    log.info('Ön indirme hazır (%s) / %s', prefetch.quality.label, prefetch.job_id)
-    await prefetch.show_ready()
-    return path
+        data = json.loads(PREFETCH_INDEX.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
-def start_prefetch(job_id, status, url, options, language, menu_text, markup):
-    index = best_index(options)
-    prefetch = Prefetch(
-        job_id, index, url, options[index], status, language, menu_text, markup,
-    )
-    prefetches[job_id] = prefetch
-    prefetch.task = asyncio.create_task(prefetch_worker(prefetch))
+def save_prefetch_index(data):
+    try:
+        PREFETCH_INDEX.parent.mkdir(parents=True, exist_ok=True)
+        temporary = PREFETCH_INDEX.with_name(PREFETCH_INDEX.name + '.tmp')
+        temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        temporary.replace(PREFETCH_INDEX)
+    except OSError:
+        log.warning('Ön indirme kaydı yazılamadı.')
 
 
-def consume_prefetch(task):
-    if task is None or not task.done():
+def cached_prefetch_paths(url, quality):
+    data = load_prefetch_index()
+    entry = data.get(url)
+    if not isinstance(entry, dict) or entry.get('quality') != quality_key(quality):
+        return None
+    folder_id = entry.get('folder')
+    files = entry.get('files')
+    if not isinstance(folder_id, str) or not isinstance(files, list) or not files:
+        return None
+    directory = storage.CACHE / 'isler' / folder_id
+    paths = [directory / str(name) for name in files]
+    if all(path.is_file() for path in paths):
+        return folder_id, paths
+    data.pop(url, None)
+    save_prefetch_index(data)
+    return None
+
+
+def remember_prefetch(url, quality, folder_id, path):
+    paths = list(path) if isinstance(path, (list, tuple)) else [path]
+    data = load_prefetch_index()
+    data[url] = {
+        'quality': quality_key(quality),
+        'folder': folder_id,
+        'files': [Path(item).name for item in paths],
+    }
+    save_prefetch_index(data)
+
+
+def prefetch_done(task):
+    prefetch_tasks.discard(task)
+    if task.cancelled():
         return
     try:
-        task.result()
+        task.exception()
     except BaseException:
         pass
 
 
+async def prefetch_worker(prefetch):
+    folder_id = prefetch.storage_id
+    hold_folder(folder_id)
+    try:
+        directory = storage.folder(folder_id)
+        log.info('Ön indirme başladı (%s) / %s', prefetch.quality.label, folder_id)
+        try:
+            async with slots:
+                await prefetch.show_menu_progress()
+                path = await media.download(
+                    prefetch.url, prefetch.quality, directory, prefetch.on_progress,
+                )
+        except asyncio.CancelledError:
+            storage.remove(folder_id)
+            raise
+        except Exception as error:
+            log.warning('Ön indirme başarısız — %s / %s', error, folder_id)
+            storage.remove(folder_id)
+            return error
+        prefetch.ready = True
+        remember_prefetch(prefetch.url, prefetch.quality, folder_id, path)
+        log.info('Ön indirme hazır (%s) / %s', prefetch.quality.label, folder_id)
+        await prefetch.show_ready()
+        try:
+            await enforce_storage()
+        except Exception:
+            log.warning('Depolama temizliği yapılamadı.')
+        return path
+    finally:
+        release_folder(folder_id)
+
+
+async def start_prefetch(job_id, status, url, options, language, menu_text, markup):
+    index = best_index(options)
+    quality = options[index]
+    cached = cached_prefetch_paths(url, quality)
+    if cached is not None:
+        folder_id, paths = cached
+        prefetch = Prefetch(
+            job_id, index, url, quality, status, language, menu_text, markup,
+            storage_id=folder_id,
+        )
+        prefetch.ready = True
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(paths)
+        prefetch.task = future
+        prefetches[job_id] = prefetch
+        await prefetch.show_ready()
+        return
+    prefetch = Prefetch(
+        job_id, index, url, quality, status, language, menu_text, markup,
+        storage_id=f'pf-{job_id}',
+    )
+    prefetches[job_id] = prefetch
+    task = asyncio.create_task(prefetch_worker(prefetch))
+    prefetch.task = task
+    prefetch_tasks.add(task)
+    task.add_done_callback(prefetch_done)
+
+
 def discard_prefetch(job_id):
+    # Ön indirmeyi iptal etme: menüden ayır, arka planda indirip önbelleğe yazsın.
     prefetch = prefetches.pop(job_id, None)
-    if prefetch is None:
-        return
-    task = prefetch.task
-    if task is None:
-        storage.remove(job_id)
-        return
-    if task.done():
-        consume_prefetch(task)
-        storage.remove(job_id)
-        return
-
-    def cleanup(done):
-        consume_prefetch(done)
-        storage.remove(job_id)
-
-    task.add_done_callback(cleanup)
-    task.cancel()
-
-
-async def stop_prefetch(job_id):
-    prefetch = prefetches.pop(job_id, None)
-    if prefetch is None:
-        return
-    task = prefetch.task
-    if task is not None:
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-    storage.remove(job_id)
+    if prefetch is not None:
+        prefetch.handler = None
+    return prefetch
 
 
 class UploadState:
@@ -774,6 +862,8 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
     percentages = prefetch.percentages if prefetch is not None else {}
     stats = prefetch.stats if prefetch is not None else {}
     prefix = texts.t(language, 'job.auto', label=quality.label) if auto else ''
+    storage_id = prefetch.storage_id if prefetch is not None else job_id
+    hold_folder(storage_id)
 
     async def show(text, keyboard=None):
         try:
@@ -798,9 +888,9 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
 
     if prefetch is not None:
         prefetch.handler = on_progress
-    directory = storage.folder(job_id)
 
     async def download_fresh():
+        directory = storage.folder(job_id)
         async with slots:
             await show(prefix + texts.t(
                 language, 'progress.download', title=title,
@@ -811,7 +901,7 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
     async def work():
         try:
             if prefetch is not None:
-                result = await prefetch.task
+                result = await asyncio.shield(prefetch.task)
                 if isinstance(result, Exception):
                     raise result
                 path = result
@@ -848,9 +938,12 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
                     await watcher
                 except (asyncio.CancelledError, Exception):
                     pass
-            storage.touch(job_id)
+            storage.touch(storage_id)
         finally:
-            storage.remove(job_id)
+            if prefetch is None:
+                storage.remove(job_id)
+            else:
+                storage.touch(storage_id)
 
     try:
         if prefetch is not None:
@@ -906,9 +999,15 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
     finally:
         running.pop(job_id, None)
         owners.pop(job_id, None)
+        if prefetch is not None:
+            prefetch.handler = None
         await react(source, None)
-        for removed in await asyncio.to_thread(storage.enforce, skip=(job_id,)):
-            log.info('Depolama sınırı — eski iş silindi / %s', removed)
+        try:
+            await enforce_storage()
+        except Exception:
+            log.warning('Depolama temizliği yapılamadı.')
+        finally:
+            release_folder(storage_id)
 
 
 SEND_TIMEOUT = 600
