@@ -37,6 +37,7 @@ log = logging.getLogger('yeb')
 
 MAX_DOWNLOADS = 2
 AUTO_SELECT_SECONDS = 30
+CANCEL_DELETE_SECONDS = 5
 URL_PATTERN = re.compile(r'https?://\S+')
 # Uzun selam biçimi: "selamün aleyküm" (kısa "sa/slm/selam" tetiklemez).
 # Büyük/küçük harf ve selamdan sonraki ek metin önemsiz; "ö/ü" yerine "o/u" yazımı da kabul.
@@ -467,6 +468,24 @@ def cancel_markup(job_id, language='tr'):
     ]])
 
 
+late_deletes = set()
+
+
+async def delete_later(message, delay=CANCEL_DELETE_SECONDS):
+    try:
+        await asyncio.sleep(delay)
+        await message.delete()
+    except (TelegramError, asyncio.CancelledError):
+        pass
+
+
+def schedule_delete(message, delay=CANCEL_DELETE_SECONDS):
+    # "İptal edildi." mesajı bir süre sonra sohbetten kaldırılır.
+    task = asyncio.create_task(delete_later(message, delay))
+    late_deletes.add(task)
+    task.add_done_callback(late_deletes.discard)
+
+
 async def is_chat_admin(chat_id, user_id, bot):
     try:
         member = await bot.get_chat_member(chat_id, user_id)
@@ -580,9 +599,10 @@ async def on_button(update, context):
         clear_menu(job_id)
         await react(source, None)
         try:
-            await query.edit_message_text(texts.t(language, 'menu.cancelled'))
+            edited = await query.edit_message_text(texts.t(language, 'menu.cancelled'))
         except TelegramError:
-            pass
+            edited = None
+        schedule_delete(edited if hasattr(edited, 'delete') else query.message)
         return
     prefetch = prefetches.pop(job_id, None)
     if prefetch is not None and prefetch.index != index:
@@ -972,6 +992,7 @@ async def process(status, source, url, title, quality, job_id, cancel, auto=Fals
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
                 await show(texts.t(language, 'job.cancelled'))
+                schedule_delete(status)
         finally:
             cancellation.cancel()
             if not worker.done():
