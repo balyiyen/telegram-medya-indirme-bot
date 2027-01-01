@@ -55,6 +55,7 @@ pending_add = {}
 pending_feedback = set()
 slots = asyncio.Semaphore(MAX_DOWNLOADS)
 PREFETCH_INDEX = storage.CACHE / 'prefetch.json'
+LINK_INDEX = storage.CACHE / 'links.json'
 
 
 def lang(chat_id):
@@ -85,6 +86,8 @@ def active_skip(*extra):
 
 async def enforce_storage(*extra):
     removed = await asyncio.to_thread(storage.enforce, skip=active_skip(*extra))
+    if removed:
+        await asyncio.to_thread(forget_folders, removed)
     for item in removed:
         log.info('Depolama sınırı — eski iş silindi / %s', item)
 
@@ -370,33 +373,45 @@ def best_index(options):
 
 async def offer(context, message, url):
     language = lang(message.chat_id)
-    status = await message.reply_text(texts.t(language, 'menu.inspecting'), do_quote=True)
-    try:
-        async with slots:
-            title, options = await media.inspect(url)
-    except media.MediaError as error:
-        log.warning('Medya analizi başarısız — %s', error)
-        await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error,
-                                  url=url, detail=str(error), chat=message.chat,
-                                  message_id=message.message_id)
-        await react(message, None)
-        await status.edit_text(f'⚠️ {error}')
-        return
-    except TimeoutError as error:
-        await error_alerts.report(message.get_bot(), 'Bağlantı analizi zaman aşımına uğradı', error,
-                                  url=url, chat=message.chat, message_id=message.message_id)
-        await react(message, None)
-        await status.edit_text(texts.t(language, 'error.inspect_timeout'))
-        return
-    except Exception as error:
-        await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error, url=url,
-                                  chat=message.chat, message_id=message.message_id)
-        await react(message, None)
-        await status.edit_text(texts.t(language, 'error.inspect'))
-        return
+    cached = cached_link(url)
+    status = None
+    if cached is not None:
+        title, options = cached
+        log.info('Bağlantı önbellekten alındı / %s', url)
+    else:
+        status = await message.reply_text(texts.t(language, 'menu.inspecting'), do_quote=True)
+        try:
+            async with slots:
+                title, options = await media.inspect(url)
+        except media.MediaError as error:
+            log.warning('Medya analizi başarısız — %s', error)
+            await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error,
+                                      url=url, detail=str(error), chat=message.chat,
+                                      message_id=message.message_id)
+            await react(message, None)
+            await status.edit_text(f'⚠️ {error}')
+            return
+        except TimeoutError as error:
+            await error_alerts.report(message.get_bot(), 'Bağlantı analizi zaman aşımına uğradı', error,
+                                      url=url, chat=message.chat, message_id=message.message_id)
+            await react(message, None)
+            await status.edit_text(texts.t(language, 'error.inspect_timeout'))
+            return
+        except Exception as error:
+            await error_alerts.report(message.get_bot(), 'Bağlantı analizi başarısız', error, url=url,
+                                      chat=message.chat, message_id=message.message_id)
+            await react(message, None)
+            await status.edit_text(texts.t(language, 'error.inspect'))
+            return
+        if not options:
+            await react(message, None)
+            await status.edit_text(texts.t(language, 'menu.none', limit=limit_text()))
+            return
+        remember_link(url, title[:500], options)
     if not options:
-        await react(message, None)
-        await status.edit_text(texts.t(language, 'menu.none', limit=limit_text()))
+        if status is not None:
+            await react(message, None)
+            await status.edit_text(texts.t(language, 'menu.none', limit=limit_text()))
         return
     job_id = uuid.uuid4().hex[:8]
     title = title[:500]
@@ -421,7 +436,12 @@ async def offer(context, message, url):
     menu_text = f'🎬 {title}\n\n' + texts.t(language, 'menu.choose', seconds=AUTO_SELECT_SECONDS)
     markup = InlineKeyboardMarkup(buttons)
     try:
-        await status.edit_text(menu_text, reply_markup=markup, disable_web_page_preview=True)
+        if status is None:
+            status = await message.reply_text(
+                menu_text, reply_markup=markup, do_quote=True, disable_web_page_preview=True,
+            )
+        else:
+            await status.edit_text(menu_text, reply_markup=markup, disable_web_page_preview=True)
     except TelegramError as error:
         clear_menu(job_id)
         await error_alerts.report(message.get_bot(), 'Kalite menüsü gönderilemedi', error, url=url,
@@ -745,6 +765,155 @@ def save_prefetch_index(data):
         log.warning('Ön indirme kaydı yazılamadı.')
 
 
+def load_links():
+    try:
+        data = json.loads(LINK_INDEX.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_links(data):
+    try:
+        LINK_INDEX.parent.mkdir(parents=True, exist_ok=True)
+        temporary = LINK_INDEX.with_name(LINK_INDEX.name + '.tmp')
+        temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        temporary.replace(LINK_INDEX)
+    except OSError:
+        log.warning('Bağlantı önbelleği yazılamadı.')
+
+
+def option_to_dict(option):
+    return {
+        'label': option.label,
+        'selector': option.selector,
+        'size': option.size,
+        'estimated': bool(option.estimated),
+        'streams': int(option.streams or 1),
+        'mp3': bool(option.mp3),
+        'kind': option.kind or 'video',
+        'count': int(option.count or 0),
+    }
+
+
+def option_from_dict(item):
+    if not isinstance(item, dict) or not isinstance(item.get('label'), str):
+        return None
+    size = item.get('size')
+    if isinstance(size, bool) or not isinstance(size, (int, float, type(None))):
+        return None
+    try:
+        return media.Quality(
+            label=item['label'],
+            selector=str(item.get('selector') or ''),
+            size=int(size) if size is not None else None,
+            estimated=bool(item.get('estimated')),
+            streams=int(item.get('streams') or 1),
+            mp3=bool(item.get('mp3')),
+            kind=str(item.get('kind') or 'video'),
+            count=int(item.get('count') or 0),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def cached_link(url):
+    entry = load_links().get(url)
+    if not isinstance(entry, dict):
+        return None
+    options = []
+    for item in entry.get('options') or []:
+        option = option_from_dict(item)
+        if option is None:
+            return None
+        options.append(option)
+    if not options:
+        return None
+    title = entry.get('title')
+    if not isinstance(title, str) or not title:
+        title = 'Medya'
+    detail = entry.get('detail')
+    if isinstance(detail, list) and len(detail) == 2 and all(isinstance(x, str) for x in detail):
+        media.DETAILS[url] = (detail[0], detail[1])
+    else:
+        media.DETAILS.pop(url, None)
+    return title, options
+
+
+def remember_link(url, title, options):
+    data = load_links()
+    old = data.get(url) if isinstance(data.get(url), dict) else {}
+    detail = media.DETAILS.get(url)
+    detail_data = list(detail) if isinstance(detail, tuple) and len(detail) == 2 else None
+    folders = old.get('folders') if isinstance(old.get('folders'), list) else []
+    if not folders:
+        preview = load_prefetch_index().get(url)
+        if isinstance(preview, dict) and isinstance(preview.get('folder'), str):
+            folders = [preview['folder']]
+    data[url] = {
+        'title': title,
+        'options': [option_to_dict(option) for option in options],
+        'detail': detail_data,
+        'folders': folders,
+        'updated': time.time(),
+    }
+    if len(data) > 1000:
+        oldest = sorted(
+            data.items(),
+            key=lambda pair: pair[1].get('updated', 0) if isinstance(pair[1], dict) else 0,
+        )
+        for key, _ in oldest[:len(data) - 800]:
+            data.pop(key, None)
+    save_links(data)
+
+
+def remember_link_folder(url, folder_id):
+    data = load_links()
+    entry = data.get(url)
+    if not isinstance(entry, dict):
+        return
+    folders = entry.get('folders') if isinstance(entry.get('folders'), list) else []
+    if folders == [folder_id]:
+        return
+    entry['folders'] = [folder_id]
+    data[url] = entry
+    save_links(data)
+
+
+def forget_folders(folder_ids):
+    # 10 GB sınırında silinen klasörlerin bağlantı ve ön indirme kayıtlarını temizle.
+    removed = set(folder_ids)
+    if not removed:
+        return
+    prefetch_data = load_prefetch_index()
+    changed = False
+    for url, entry in list(prefetch_data.items()):
+        if isinstance(entry, dict) and entry.get('folder') in removed:
+            prefetch_data.pop(url, None)
+            changed = True
+    if changed:
+        save_prefetch_index(prefetch_data)
+    links = load_links()
+    changed = False
+    for url, entry in list(links.items()):
+        if not isinstance(entry, dict):
+            links.pop(url, None)
+            changed = True
+            continue
+        folders = entry.get('folders') if isinstance(entry.get('folders'), list) else []
+        if not any(folder in removed for folder in folders):
+            continue
+        remaining = [folder for folder in folders if folder not in removed]
+        if remaining:
+            entry['folders'] = remaining
+            links[url] = entry
+        else:
+            links.pop(url, None)
+        changed = True
+    if changed:
+        save_links(links)
+
+
 def cached_prefetch_paths(url, quality):
     data = load_prefetch_index()
     entry = data.get(url)
@@ -805,6 +974,7 @@ async def prefetch_worker(prefetch):
             return error
         prefetch.ready = True
         remember_prefetch(prefetch.url, prefetch.quality, folder_id, path)
+        remember_link_folder(prefetch.url, folder_id)
         log.info('Ön indirme hazır (%s) / %s', prefetch.quality.label, folder_id)
         await prefetch.show_ready()
         try:
@@ -822,6 +992,7 @@ async def start_prefetch(job_id, status, url, options, language, menu_text, mark
     cached = cached_prefetch_paths(url, quality)
     if cached is not None:
         folder_id, paths = cached
+        remember_link_folder(url, folder_id)
         prefetch = Prefetch(
             job_id, index, url, quality, status, language, menu_text, markup,
             storage_id=folder_id,
