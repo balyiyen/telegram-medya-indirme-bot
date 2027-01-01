@@ -56,6 +56,7 @@ pending_feedback = set()
 slots = asyncio.Semaphore(MAX_DOWNLOADS)
 PREFETCH_INDEX = storage.CACHE / 'prefetch.json'
 LINK_INDEX = storage.CACHE / 'links.json'
+LINK_CACHE_VERSION = 2
 
 
 def lang(chat_id):
@@ -819,7 +820,7 @@ def option_from_dict(item):
 
 def cached_link(url):
     entry = load_links().get(url)
-    if not isinstance(entry, dict):
+    if not isinstance(entry, dict) or entry.get('version') != LINK_CACHE_VERSION:
         return None
     options = []
     for item in entry.get('options') or []:
@@ -843,14 +844,13 @@ def cached_link(url):
 def remember_link(url, title, options):
     data = load_links()
     old = data.get(url) if isinstance(data.get(url), dict) else {}
+    if old.get('version') != LINK_CACHE_VERSION:
+        old = {}
     detail = media.DETAILS.get(url)
     detail_data = list(detail) if isinstance(detail, tuple) and len(detail) == 2 else None
     folders = old.get('folders') if isinstance(old.get('folders'), list) else []
-    if not folders:
-        preview = load_prefetch_index().get(url)
-        if isinstance(preview, dict) and isinstance(preview.get('folder'), str):
-            folders = [preview['folder']]
     data[url] = {
+        'version': LINK_CACHE_VERSION,
         'title': title,
         'options': [option_to_dict(option) for option in options],
         'detail': detail_data,

@@ -208,8 +208,12 @@ def qualities(info):
     for fmt in formats:
         if fmt.get('vcodec') == 'images' or fmt.get('ext') == 'mhtml':
             continue
-        if fmt.get('vcodec') == 'none' or not (fmt.get('height') or fmt.get('width')):
+        if fmt.get('vcodec') == 'none':
             continue
+        if not (fmt.get('height') or fmt.get('width')):
+            # X/Twitter GIF-video gibi boyut bilgisi gelmeyen biçimleri atma; jenerik "Video" olarak sun.
+            if fmt.get('ext') not in VIDEO_EXTENSIONS and not fmt.get('vcodec'):
+                continue
         dimensions = [fmt[key] for key in ('width', 'height') if fmt.get(key)]
         resolution = min(dimensions, default=0)
         size, estimated = file_size(fmt, duration)
@@ -235,9 +239,22 @@ def qualities(info):
 
     options = [video[height][1] for height in sorted(video, reverse=True)[:8]]
     if video or audio_only:
-        mp3_size = round(duration * AUDIO_RATE) if duration else None
-        if mp3_size is None or mp3_size <= UPLOAD_LIMIT:
-            options.append(Quality('MP3 (128 kbps)', 'ba/b[height<=360]/b', mp3_size, True, mp3=True))
+        has_audio = bool(audio_only) or any(
+            fmt.get('acodec') not in (None, 'none') for fmt in formats
+        )
+        if not has_audio and info.get('extractor') in ('twitter', 'twitter:card'):
+            # X/Twitter GIF'leri (/tweet_video/) sessizdir; MP3 seçeneği sunma.
+            video_formats = [fmt for fmt in formats if fmt.get('ext') in VIDEO_EXTENSIONS]
+            has_audio = not video_formats or any(
+                '/tweet_video/' not in (fmt.get('url') or '') for fmt in video_formats
+            )
+        elif not has_audio:
+            # Codec bilgisi olmayan kaynaklarda ses olabilir; MP3 seçeneğini koru.
+            has_audio = True
+        if has_audio:
+            mp3_size = round(duration * AUDIO_RATE) if duration else None
+            if mp3_size is None or mp3_size <= UPLOAD_LIMIT:
+                options.append(Quality('MP3 (128 kbps)', 'ba/b[height<=360]/b', mp3_size, True, mp3=True))
     return options
 
 
@@ -295,6 +312,17 @@ async def run_ytdlp(url, *args, on_progress=None):
             await process.communicate()
 
 
+def has_media_formats(info):
+    for fmt in info.get('formats') or [info]:
+        if fmt.get('vcodec') == 'images' or fmt.get('ext') == 'mhtml':
+            continue
+        if (fmt.get('ext') in VIDEO_EXTENSIONS
+                or fmt.get('vcodec') not in (None, '', 'none')
+                or fmt.get('acodec') not in (None, '', 'none')):
+            return True
+    return False
+
+
 async def inspect(url):
     photos_first = bool(TIKTOK_PHOTO.search(url))
     instagram = INSTAGRAM_POST.search(url)
@@ -320,7 +348,9 @@ async def inspect(url):
     if photos_first or info.get('_type') == 'playlist' or info.get('entries'):
         return await inspect_photos(url)
     options = qualities(info)
-    if not options and gallery_supported(url):
+    # Sadece gerçekten video/ses biçimi yoksa fotoğraf galerisine düş; kalite elenince
+    # (boyut sınırı vb.) videoyu yanlışlıkla fotoğraf olarak sınıflandırma.
+    if not options and not has_media_formats(info) and gallery_supported(url):
         return await inspect_photos(url)
     title = info.get('title') or 'Medya'
     DETAILS[url] = (title, (info.get('description') or '').strip())
@@ -509,10 +539,13 @@ async def inspect_photos(url):
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     extensions = [line.strip().lower().lstrip('.') for line in text.splitlines() if line.strip()]
-    items = [ext for ext in extensions if f'.{ext}' not in AUDIO_EXTENSIONS]
-    if not items:
+    images = [ext for ext in extensions if f'.{ext}' in IMAGE_EXTENSIONS]
+    videos = [ext for ext in extensions if ext in VIDEO_EXTENSIONS]
+    if not images:
+        if videos:
+            raise MediaError('Bu bağlantı video içeriyor; video olarak çözümlenemedi.')
         raise MediaError('Bağlantıda indirilebilir içerik bulunamadı.')
-    count = min(len(items), GALLERY_LIMIT)
+    count = min(len(images), GALLERY_LIMIT)
     if count > 1:
         label = f'📷 {count} fotoğraf'
     else:
@@ -554,6 +587,7 @@ async def download(url, quality, directory, on_progress):
 
 
 GALLERY_SOURCES = ('instagram.com', 'x.com', 'twitter.com', 'facebook.com', 'tiktok.com')
+VIDEO_EXTENSIONS = ('mp4', 'mov', 'webm', 'mkv', 'm4v', '3gp', 'avi', 'flv', 'ts')
 GALLERY_LIMIT = 10
 # TikTok fotoğraf (photo/slideshow) gönderileri: yt-dlp yalnızca videoyu çözer, fotoğrafları gallery-dl alır.
 TIKTOK_PHOTO = re.compile(r'tiktok\.com/(?:@[^/]+/)?photo/', re.IGNORECASE)
