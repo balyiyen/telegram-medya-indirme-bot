@@ -43,8 +43,8 @@ DETAILS = {}
 # Instagram gönderi -> [(uzantı, medya_url)] (çerezsiz herkese açık GraphQL'den).
 INSTAGRAM_PHOTOS = {}
 INSTAGRAM_POST = re.compile(r'instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)', re.IGNORECASE)
-# TikTok fotoğraf gönderisi -> müzik akışı URL'si (gallery-dl metadata'sından).
-TIKTOK_MUSIC = {}
+# TikTok fotoğraf gönderisi (kanonik URL) -> {"images": [[url, ...], ...], "music": url, "desc": metin}
+TIKTOK_DATA = {}
 _IG_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
 _BROWSER_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
                '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
@@ -354,13 +354,20 @@ async def resolve_url(url):
     target = url
     try:
         import httpx
+        current = url
         async with httpx.AsyncClient(
-            follow_redirects=True, timeout=20, headers={'User-Agent': 'Mozilla/5.0'},
+            follow_redirects=False, timeout=20, headers={'User-Agent': _BROWSER_UA},
         ) as client:
-            response = await client.get(url)
-        final = urlsplit(str(response.url))
-        if final.hostname and final.path:
-            target = f'{final.scheme}://{final.netloc}{final.path}'
+            for _ in range(5):
+                response = await client.get(current)
+                location = response.headers.get('location')
+                if response.status_code in (301, 302, 303, 307, 308) and location:
+                    current = str(response.url.join(location))
+                    continue
+                final = urlsplit(str(response.url))
+                if final.hostname and final.path:
+                    target = f'{final.scheme}://{final.netloc}{final.path}'
+                break
     except Exception:
         target = url
     if target != url:
@@ -394,6 +401,34 @@ async def _tiktok_photo_info(url):
     return _find_tiktok_post(data)
 
 
+def _tiktok_media(post):
+    images = []
+    for item in (post.get('imagePost') or {}).get('images') or []:
+        urls = [
+            url for url in ((item.get('imageURL') or {}).get('urlList') or [])
+            if isinstance(url, str) and url.startswith('http')
+        ]
+        if urls:
+            images.append(urls)
+    if not images:
+        return None
+    music = (post.get('music') or {}).get('playUrl')
+    if not isinstance(music, str) or not music.startswith('http'):
+        music = None
+    return {'images': images, 'music': music, 'desc': (post.get('desc') or '').strip()}
+
+
+async def _tiktok_data(url):
+    target = await resolve_url(url)
+    data = TIKTOK_DATA.get(target)
+    if data is None:
+        post = await _tiktok_photo_info(target)
+        data = _tiktok_media(post) if post else None
+        if data is not None:
+            TIKTOK_DATA[target] = data
+    return target, data
+
+
 def _fetch_music(url, destination):
     from curl_cffi import requests as browser_requests
     session = browser_requests.Session(impersonate='chrome', timeout=30)
@@ -406,24 +441,65 @@ def _fetch_music(url, destination):
         session.close()
 
 
+async def _fetch_tiktok_images(data, directory, count):
+    selected = data['images'][:count]
+    if not selected:
+        raise MediaError('Fotoğraflar indirilemedi.')
+    import httpx
+    headers = {'User-Agent': _BROWSER_UA, 'Referer': 'https://www.tiktok.com/'}
+    created = []
+
+    async def fetch(client, index, candidates):
+        for image_url in candidates:
+            try:
+                response = await client.get(image_url)
+            except httpx.HTTPError:
+                continue
+            if response.status_code != 200 or not response.content:
+                continue
+            content_type = (response.headers.get('content-type') or '').lower()
+            suffix = '.png' if 'png' in content_type else '.webp' if 'webp' in content_type else '.jpg'
+            path = directory / f'foto_{index:03d}{suffix}'
+            path.write_bytes(response.content)
+            created.append(path)
+            return path
+        raise MediaError('Fotoğraflar indirilemedi.')
+
+    async with httpx.AsyncClient(timeout=30, headers=headers, follow_redirects=True) as client:
+        results = await asyncio.gather(*(
+            fetch(client, index, candidates)
+            for index, candidates in enumerate(selected, 1)
+        ), return_exceptions=True)
+    paths = [result for result in results if isinstance(result, Path)]
+    if len(paths) != len(selected):
+        for path in created:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise MediaError('Fotoğraflar indirilemedi.')
+    for path in paths:
+        if path.stat().st_size > UPLOAD_LIMIT:
+            raise MediaError('Fotoğraf Telegram boyut sınırını aştı.')
+    return sorted(paths)
+
+
 async def inspect_photos(url):
     target = await resolve_url(url)
     if _is_tiktok(target):
-        post = await _tiktok_photo_info(target)
-        if post:
-            images = (post.get('imagePost') or {}).get('images') or []
-            total = len(images)
-            if total:
-                music = post.get('music') or {}
-                music_url = music.get('playUrl')
-                if isinstance(music_url, str) and music_url.startswith('http'):
-                    TIKTOK_MUSIC[url] = music_url
-                count = min(total, GALLERY_LIMIT)
-                label = f'📷 {count} fotoğraf' if count > 1 else '📷 Fotoğraf'
-                options = [Quality(label, '', None, True, kind='photos', count=count)]
-                if url in TIKTOK_MUSIC:
-                    options.append(Quality('🎬 Video', '', None, True, kind='slideshow', count=total))
-                return label, options
+        _, data = await _tiktok_data(target)
+        if data:
+            if data['desc']:
+                DETAILS[url] = ('', data['desc'])
+            else:
+                DETAILS.pop(url, None)
+            total = len(data['images'])
+            count = min(total, GALLERY_LIMIT)
+            label = f'📷 {count} fotoğraf' if count > 1 else '📷 Fotoğraf'
+            options = [Quality(label, '', None, True, kind='photos', count=count)]
+            if data['music']:
+                options.append(Quality('🎬 Video', '', None, True, kind='slideshow', count=total))
+            return label, options
     scratch = Path(tempfile.mkdtemp(prefix='yeb-inspect-'))
     try:
         async with asyncio.timeout(60):
@@ -523,6 +599,13 @@ async def run_gallery(url, *args):
 
 async def download_photos(url, directory, count=GALLERY_LIMIT):
     target = await resolve_url(url)
+    if _is_tiktok(target):
+        _, data = await _tiktok_data(target)
+        if data and data['images']:
+            try:
+                return await _fetch_tiktok_images(data, directory, count)
+            except MediaError:
+                pass
     async with asyncio.timeout(600):
         await run_gallery(
             target, '-D', str(directory), '--filter', GALLERY_FILTER, '--range', f'1-{count}',
@@ -594,13 +677,15 @@ async def build_slideshow_video(images, audio, output):
         raise MediaError('Müzikli video için FFmpeg bulunamadı.')
     duration = await audio_duration(audio)
     per_image = duration / len(images) if duration else 3.0
+    # Sabit fotoğraflardan oluşan slayt için 15 fps / 960 px yeterli ve çok daha hızlı.
+    fps = 15
     args = [ffmpeg, '-y', '-hide_banner', '-loglevel', 'error']
     for image in images:
-        args += ['-loop', '1', '-t', f'{per_image:.3f}', '-i', str(image)]
+        args += ['-loop', '1', '-framerate', str(fps), '-t', f'{per_image:.3f}', '-i', str(image)]
     args += ['-i', str(audio)]
     chains = [
-        f'[{index}:v]scale=1280:1280:force_original_aspect_ratio=decrease:'
-        f'force_divisible_by=2,setsar=1,fps=30,format=yuv420p[v{index}]'
+        f'[{index}:v]scale=960:960:force_original_aspect_ratio=decrease:'
+        f'force_divisible_by=2,setsar=1,fps={fps},format=yuv420p[v{index}]'
         for index in range(len(images))
     ]
     if len(images) == 1:
@@ -612,7 +697,7 @@ async def build_slideshow_video(images, audio, output):
     args += [
         '-filter_complex', ';'.join(chains),
         '-map', video_label, '-map', f'{len(images)}:a',
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-tune', 'stillimage',
         '-c:a', 'aac', '-b:a', '128k', '-shortest',
         '-movflags', '+faststart', str(output),
     ]
@@ -626,24 +711,46 @@ async def build_slideshow_video(images, audio, output):
 
 async def download_slideshow(url, directory, count=GALLERY_LIMIT):
     target = await resolve_url(url)
+    data = None
+    if _is_tiktok(target):
+        _, data = await _tiktok_data(target)
     async with asyncio.timeout(900):
-        await run_gallery(
-            target, '-D', str(directory), '--filter', SLIDESHOW_FILTER,
-            '--windows-filenames', '-f', 'foto_{num:03d}.{extension}',
-        )
-        files = sorted(
-            (item for item in directory.iterdir() if item.is_file()),
-            key=lambda item: item.name,
-        )
-        images = [p for p in files if p.suffix.lower() in IMAGE_EXTENSIONS][:count]
-        audios = [p for p in files if p.suffix.lower() in AUDIO_EXTENSIONS]
+        images = []
+        audios = []
+        if data and data['images'] and data.get('music'):
+            audio = directory / 'muzik.mp3'
+            try:
+                images = await _fetch_tiktok_images(data, directory, count)
+                await asyncio.to_thread(_fetch_music, data['music'], audio)
+                audios = [audio]
+            except Exception:
+                for path in images:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                try:
+                    audio.unlink()
+                except OSError:
+                    pass
+                images = []
+                audios = []
         if not images:
-            raise MediaError('Fotoğraflar indirilemedi.')
-        if not audios:
-            music_url = TIKTOK_MUSIC.get(url)
-            if music_url:
+            await run_gallery(
+                target, '-D', str(directory), '--filter', SLIDESHOW_FILTER,
+                '--windows-filenames', '-f', 'foto_{num:03d}.{extension}',
+            )
+            files = sorted(
+                (item for item in directory.iterdir() if item.is_file()),
+                key=lambda item: item.name,
+            )
+            images = [p for p in files if p.suffix.lower() in IMAGE_EXTENSIONS][:count]
+            audios = [p for p in files if p.suffix.lower() in AUDIO_EXTENSIONS]
+            if not images:
+                raise MediaError('Fotoğraflar indirilemedi.')
+            if not audios and data and data.get('music'):
                 audio = directory / 'muzik.mp3'
-                await asyncio.to_thread(_fetch_music, music_url, audio)
+                await asyncio.to_thread(_fetch_music, data['music'], audio)
                 audios = [audio]
         if not audios:
             raise MediaError('Videonun şarkısı indirilemedi.')
